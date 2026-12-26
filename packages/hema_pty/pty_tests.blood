@@ -1,0 +1,39 @@
+namespace hema.pty
+
+test "PtyBridge spawns real OS PTY, streams Channel.Pty frames, and renders in HostSession vt.Terminal" {
+    provide { pty.PtySys, std.os.Libc } {
+        let bridge = PtyBridge.spawn(1, "/bin/sh", ["-c", "printf 'hematui-live-pty\\r\\n'"], 12, 60)?
+        let session = hema.host.core.HostSession.new()
+
+        let step_ok: Option<bool> = try {
+            let attempts: u64 = 0
+            let got_any = false
+            while attempts < 30 {
+                match bridge.read_frame(25)? {
+                    .Some(frame) => {
+                        let wire = hema.proto.encode_frame(frame, false)?
+                        let _ = session.apply_wire_frame(wire)?
+                        got_any = true
+                        let lines = session.pty_lines(1, 4)
+                        if lines.len() > 0 && lines[0].contains("hematui-live-pty") {
+                            break
+                        }
+                    }
+                    .None => {
+                        if got_any {
+                            break
+                        }
+                    }
+                }
+                attempts += 1
+            }
+            got_any
+        }
+        let _status = bridge.close()
+        assert step_ok == .Some(true)
+
+        let lines = session.pty_lines(1, 4)
+        assert lines.len() > 0
+        assert lines[0].contains("hematui-live-pty")
+    }
+}

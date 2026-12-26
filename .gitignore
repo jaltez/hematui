@@ -1,0 +1,10 @@
+# Blood build & local artifacts
+.blood/
+*.bin
+*.o
+*.wasm
+
+# Editor / OS
+.DS_Store
+*.swp
+*~

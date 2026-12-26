@@ -1,0 +1,426 @@
+namespace hema.host.web
+
+/// Opaque WASM surface handle stored in Blood's safe `std.hot` handle table.
+/// Exposes the exact 16-symbol `pkg/ui/web/js/window.js` ABI plus HemaProto
+/// binary wire push/pop & resumable viewport exports (`zero imports` on wasm32).
+pub struct WebSurfaceInstance {
+    pub surface: ui.web.Surface<WebMsg>,
+    pub app: WebAppState,
+    pub rx_buf: std.bytes.Bytes,
+}
+
+priv fn viewport_from_dims(w: f32, h: f32, coarse: bool, reduced: bool) -> hema.proto.ViewportProfile {
+    let pw = if w > 0.0 && w < 65535.0 { w.to_u64().to_u16() } else { 390u16 }
+    let ph = if h > 0.0 && h < 65535.0 { h.to_u64().to_u16() } else { 844u16 }
+    let cols = if pw >= 8 { pw / 8 } else { 40u16 }
+    let rows = if ph >= 18 { ph / 18 } else { 20u16 }
+    let class: hema.proto.ViewportClass = if pw >= 900 { .Wide } else if pw >= 600 { .Medium } else { .Compact }
+    hema.proto.ViewportProfile {
+        class,
+        pointer: if coarse { .Coarse } else { .Fine },
+        cols,
+        rows,
+        px_w: pw,
+        px_h: ph,
+        dpr_x100: 200,
+        reduced_motion: reduced,
+    }
+}
+
+pub fn create_surface_handle(width: f32, height: f32, reduced: u32) -> u64 {
+    let red = reduced != 0u32
+    let vp = viewport_from_dims(width, height, width < 600.0, red)
+    let inst = WebSurfaceInstance {
+        surface: ui.web.Surface.open<WebMsg>(width, height, red),
+        app: WebAppState.new(vp),
+        rx_buf: std.bytes.Bytes.with_capacity(4096),
+    }
+    std.hot.box_new(move inst)
+}
+
+pub fn destroy_surface_handle(handle: u64) {
+    let _ = std.hot.try_box_drop<WebSurfaceInstance>(handle)
+}
+
+pub fn step_surface_handle(
+    handle: u64,
+    now_ns: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    mut header_out: [u32],
+) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            if inst.app.last_tick_ns > 0 && now_ns > inst.app.last_tick_ns {
+                let dt_ns = now_ns - inst.app.last_tick_ns
+                let dt_s = if dt_ns > 100_000_000 { 0.016f32 } else { (dt_ns.to_f64() / 1_000_000_000.0).to_f32() }
+                let _ = inst.app.session.tick(dt_s)
+            }
+            inst.app.last_tick_ns = now_ns
+            let hdr = inst.surface.step_with(mut inst.app, now_ns, kind, mods, a, b, draw_web, on_web)
+            let wrote = ui.web.write_header(hdr, mut header_out)
+            if wrote > 0 { 1u32 } else { 0u32 }
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+pub fn push_wire_handle(handle: u64, wire: [u8]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            if wire.len() > 0 {
+                inst.rx_buf.push_bytes(wire)
+            }
+            let applied: u32 = 0
+            while inst.rx_buf.len() >= hema.proto.FRAME_HEADER_BYTES {
+                let view = inst.rx_buf.view_of()
+                let r = std.bytes.Reader.new(view)
+                let _ch = r.u8() ?? break
+                let _fl = r.u8() ?? break
+                let _sid = r.u16_le() ?? break
+                let plen = r.u32_le() ?? break
+                let needed = hema.proto.FRAME_HEADER_BYTES + plen.to_u64()
+                if inst.rx_buf.len() < needed {
+                    break
+                }
+                let consumed = try { inst.app.session.apply_wire_frame(view)? } catch {
+                    hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => 0u64
+                }
+                if consumed == 0 {
+                    inst.rx_buf.clear()
+                    break
+                }
+                inst.rx_buf.consume(consumed)
+                applied += 1
+            }
+            applied
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+pub fn pop_wire_handle(handle: u64, mut out: [u8]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            if inst.app.outgoing_wire.is_empty() {
+                return 0u32
+            }
+            let first_len = inst.app.outgoing_wire[0].len()
+            if first_len > out.len() {
+                return first_len.to_u32()
+            }
+            for i in 0..first_len {
+                out[i] = inst.app.outgoing_wire[0][i]
+            }
+            let rest = Vec.with_capacity<Vec<u8>>(inst.app.outgoing_wire.len() - 1)
+            for i in 1..inst.app.outgoing_wire.len() {
+                rest.push(inst.app.outgoing_wire[i].clone())
+            }
+            inst.app.outgoing_wire = move rest
+            first_len.to_u32()
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+pub fn queue_resume_handle(handle: u64, client_id: u32) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            let sid = if inst.app.session.session_id.raw == 0 { hema.proto.SessionId.new(1) } else { inst.app.session.session_id }
+            let msg: hema.proto.ControlMsg = if inst.app.session.gen == 0 {
+                .Hello {
+                    protocol_version: hema.proto.PROTOCOL_VERSION,
+                    client_id: hema.proto.ClientId.new(client_id),
+                    viewport: inst.app.session.viewport,
+                }
+            } else {
+                .Resume {
+                    session_id: sid,
+                    client_id: hema.proto.ClientId.new(client_id),
+                    last_acked_gen: inst.app.session.gen,
+                    viewport: inst.app.session.viewport,
+                }
+            }
+            queue_wire_frame(mut inst.app, hema.proto.Frame {
+                channel: .Control,
+                flags: 0,
+                stream_id: 0,
+                payload: hema.proto.encode_control(msg),
+            })
+            1u32
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+pub fn set_viewport_handle(handle: u64, width: f32, height: f32, coarse: u32) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            let vp = viewport_from_dims(width, height, coarse != 0u32, inst.app.session.viewport.reduced_motion)
+            inst.app.session.viewport = vp
+            1u32
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+pub fn session_gen_handle(handle: u64) -> u64 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            inst.app.session.gen
+        }
+        .Invalid | .Busy => 0u64
+    }
+}
+
+pub fn send_pty_bytes_handle(handle: u64, stream_id: u16, bytes: [u8]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            queue_wire_frame(mut inst.app, hema.proto.Frame {
+                channel: .Pty,
+                flags: 0,
+                stream_id,
+                payload: bytes.to_vec(),
+            })
+            1u32
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+// --- Exported WASM / C ABI matching pkg/ui/web/js/window.js + HemaProto bridge ---
+
+@export("open_surface")
+pub fn wasm_open_surface(width: f32, height: f32, reduced: u32) -> u64 {
+    create_surface_handle(width, height, reduced)
+}
+
+@export("close_surface")
+pub fn wasm_close_surface(handle: u64) {
+    destroy_surface_handle(handle)
+}
+
+@export("step_surface")
+pub fn wasm_step_surface(
+    handle: u64,
+    now_ns: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    mut header_out: [u32],
+) -> u32 {
+    step_surface_handle(handle, now_ns, kind, mods, a, b, mut header_out)
+}
+
+@export("edit_surface")
+pub fn wasm_edit_surface(
+    handle: u64,
+    id: u64,
+    now_ns: u64,
+    basis_rev: u64,
+    command: u32,
+    anchor: u32,
+    caret: u32,
+    data: [u8],
+) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            let ok = inst.surface.edit_with(mut inst.app, id, now_ns, basis_rev, command, anchor, caret, data, draw_web, on_web)
+            if ok { 1u32 } else { 0u32 }
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+@export("read_surface_quads")
+pub fn wasm_read_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            inst.surface.copy_quads(mut out)
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+@export("read_surface_tris")
+pub fn wasm_read_tris(handle: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            inst.surface.copy_tris(mut out)
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+@export("read_surface_icons")
+pub fn wasm_read_icons(handle: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            inst.surface.copy_icons(mut out)
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+@export("read_surface_runs")
+pub fn wasm_read_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            inst.surface.copy_runs(mut out)
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+@export("read_surface_glyphs")
+pub fn wasm_read_glyphs(handle: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            inst.surface.copy_glyphs(mut out)
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+@export("read_surface_strokes")
+pub fn wasm_read_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            inst.surface.copy_strokes(mut out)
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+@export("read_surface_images")
+pub fn wasm_read_images(handle: u64, mut out: [ui.engine.ImageInst]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            inst.surface.copy_images(mut out)
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+@export("read_surface_clips")
+pub fn wasm_read_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            inst.surface.copy_clips(mut out)
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+@export("read_surface_text")
+pub fn wasm_read_text(handle: u64, mut out: [u8]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            inst.surface.copy_text(mut out)
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+@export("read_surface_controls")
+pub fn wasm_read_controls(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            inst.surface.copy_controls(mut out)
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+@export("read_surface_names")
+pub fn wasm_read_names(handle: u64, mut out: [u8]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            inst.surface.copy_names(mut out)
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+@export("read_surface_surfaces")
+pub fn wasm_read_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
+    let key = std.hot.box_key<WebSurfaceInstance>()
+    match std.hot.try_box_lease(handle, key) {
+        .Claimed { value: (lease, inst) } => {
+            defer std.hot.box_restore(move lease, move inst)
+            inst.surface.copy_surfaces(mut out)
+        }
+        .Invalid | .Busy => 0u32
+    }
+}
+
+@export("hema_push_wire")
+pub fn wasm_hema_push_wire(handle: u64, wire: [u8]) -> u32 {
+    push_wire_handle(handle, wire)
+}
+
+@export("hema_pop_wire")
+pub fn wasm_hema_pop_wire(handle: u64, mut out: [u8]) -> u32 {
+    pop_wire_handle(handle, mut out)
+}
+
+@export("hema_queue_resume")
+pub fn wasm_hema_queue_resume(handle: u64, client_id: u32) -> u32 {
+    queue_resume_handle(handle, client_id)
+}
+
+@export("hema_set_viewport")
+pub fn wasm_hema_set_viewport(handle: u64, width: f32, height: f32, coarse: u32) -> u32 {
+    set_viewport_handle(handle, width, height, coarse)
+}
+
+@export("hema_session_gen")
+pub fn wasm_hema_session_gen(handle: u64) -> u64 {
+    session_gen_handle(handle)
+}
+
+@export("hema_send_pty_bytes")
+pub fn wasm_hema_send_pty_bytes(handle: u64, stream_id: u16, bytes: [u8]) -> u32 {
+    send_pty_bytes_handle(handle, stream_id, bytes)
+}

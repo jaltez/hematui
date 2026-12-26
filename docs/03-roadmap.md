@@ -1,0 +1,109 @@
+# HemaTUI Roadmap
+
+This roadmap takes HemaTUI from an empty repository to a verified, high-efficiency, all-Blood Terminal 2.0 core, kernel, kit, and cross-OS host ecosystem.
+
+---
+
+## Milestone Overview
+
+```mermaid
+flowchart LR
+    P0["Phase 0\nToolchain & Workspace"] --> P1["Phase 1\nhema-proto + Proofs"]
+    P1 --> P2["Phase 2\nhema-kernel + hema-kit\n+ Classic Fallback"]
+    P2 --> P3["Phase 3\nhema-host Native GPU\n+ Local Loopback"]
+    P3 --> P4["Phase 4\nSSH Transport, PTY Panes\n& Motion/Layering"]
+    P4 --> P5["Phase 5\nhema-host-web (WASM),\nKitty/Sixel & Perf"]
+```
+
+---
+
+## Phase 0 — Toolchain, Workspace & Guardrails
+**Goal:** Establish a reproducible Blood development environment and clean multi-package workspace structure.
+
+- Install Blood toolchain (`~/.blood/bin`) and pin the compiler version in the repository.
+- Verify `blood check`, `blood test`, and `blood run` on Linux x86-64 (and document macOS Apple Silicon + WASM `wasm-ld` prerequisites).
+- Initialize `workspace.blood` and skeleton `package.blood` manifests with strict capability boundaries (`caps: []` on pure packages; zero `std.crypto`/`pkg/tls` dependencies).
+- Configure CI / local verification script running `blood check`, `blood test`, and capability audits.
+
+**Exit Gate:** `blood check` and `blood test` succeed across the empty workspace in < 1 second.
+
+---
+
+## Phase 1 — `hema-proto` & Formally Verified Wire Core
+**Goal:** Build and verify the pure-Blood retained scene IR, binary codec, multiplexer, and handshake state machine.
+
+- Define v0.1 scene types (`NodeId`, `StyleId`, 10 core node kinds, `ScenePatch`, `InputEvent`, `MotionSpec`).
+- Implement zero-`unsafe` binary encoder/decoder with strict size/depth limits and `pkg/lz4` block/dictionary compression.
+- Implement the 5-channel multiplexer (`Control`, `Scene`, `Input`, `Pty`, `Assets`) with credit-based flow control for `Pty`/`Assets`.
+- Implement the in-band TTY handshake state machine (`RawTty → Probing → HemaActive | FallbackActive → Closing`).
+- Write **`pkg/verify` finite-state models** proving:
+  - Handshake never leaks binary garbage into standard terminals.
+  - Multiplexer cannot deadlock or starve `Control`/`Input` under saturated `Pty`.
+  - Round-trip codec & patch application preserve scene integrity.
+- Add `std.Tape` property-based fuzz tests with shrinking for all wire decoders.
+
+**Exit Gate:** All `pkg/verify` exhaustive proofs and property tests pass with zero failures; `hema-proto` compiles with `caps: []` and zero FFI.
+
+---
+
+## Phase 2 — `hema-kernel`, `hema-kit` & Classic Fallback (`pkg/tui`)
+**Goal:** Let Blood apps declare rich interfaces once using `hema-kit` and immediately run them cleanly inside *any* standard terminal.
+
+- Implement `hema-kernel`:
+  - Slab-reused retained scene builder and structural tree differ (`old_tree` vs `new_tree` → minimal `ScenePatch`).
+  - Focus manager, keybinding router, and semantic `Msg` dispatch.
+  - Capability router (`HemaProto` vs `Fallback`).
+- Implement `hema-kit` v0.1:
+  - Ergonomic Elm-style `hema.View<Msg>` + `hema.Cmds<Msg>` API aligned with Blood's `pkg/ui` & `pkg/tui`.
+  - Core components: `Box` (row/col/stack), `Split`, `Panel`, `Text`, `Button`, `Input`, `VList`, `Layer` (modal/palette), `Canvas` (vector sparklines/bars), and `pkg/ui/tokens` dark/light themes.
+- Implement `hema-fallback` Tier 3 (`pkg/tui` + `pkg/terminal` + `subcell.blood` for `Canvas`).
+- Build `apps/hema_demo` (dashboard with sidebar list, split pane, animated command palette, live chart) running in standard terminals on Linux/macOS/Windows Console.
+
+**Exit Gate:** `apps/hema_demo` runs smoothly in standard terminals with zero flicker, responsive keyboard/mouse input, and full headless `tui.Harness` test coverage.
+
+---
+
+## Phase 3 — `hema-host` (Native GPU Client) & Local Loopback
+**Goal:** Bring Terminal 2.0 to life: run the *unmodified* `apps/hema_demo` inside a GPU-accelerated `hema-host` window with app-grade typography, layering, and 60–120 fps spring motion.
+
+- Implement `hema-host-core` (`caps: []`):
+  - Patch applier & retained scene store.
+  - Local `pkg/motion` spring/ease animation clock with `retarget_at` interruption support.
+  - Local smooth scrolling, hover state, split dragging, and `z-index` layer stack (scrim, focus trap, floating drag).
+- Implement `apps/hema_host` on `pkg/ui` + `pkg/motion`:
+  - Map all 10 `HemaProto` node kinds onto `pkg/ui` (`View`, `canvas.blood`, `layers.blood`, native text/IME).
+  - Connect `apps/hema_host` ↔ `apps/hema_demo` over a local child-process `stdio` pipe (exact same framing as SSH).
+- Verify 0 ms local interaction latency (resize, hover, scroll, spring open/close of command palette) and dual-backend snapshot parity.
+
+**Exit Gate:** The exact same `apps/hema_demo` binary renders as a crisp TUI in GNOME Terminal/Terminal.app and automatically upgrades into a 60–120 fps GPU-composited app with spring animations and proportional fonts inside `hema-host`.
+
+---
+
+## Phase 4 — Transparent SSH Transport & Embedded VT/PTY Panes
+**Goal:** Deliver the complete remote-first Terminal 2.0 experience over standard SSH with classic shells embedded seamlessly inside rich layouts.
+
+- Implement `hema-transport` SSH driver:
+  - `hematui connect <user@host> [-- <remote-cmd>]` spawning the system `ssh` binary with clean argv passing (inheriting `~/.ssh/config`, keys, agent forwarding, `ProxyJump`).
+  - Handle window resize, signals, reconnect detection, and clean TTY teardown.
+- Integrate embedded `PtyPane`:
+  - Server-side `pkg/pty` spawning shells (`bash`, `zsh`, `vim`, `htop`) multiplexed over `Channel.Pty` with credit-based flow control.
+  - Client-side `pkg/ui/terminal` + `pkg/vt` rendering live VT500/xterm panes inside any `hema-host` split, tab, or floating window.
+- Write `std.tasks.Tasks.Deterministic` network simulation tests (50–250 ms RTT, packet fragmentation, sudden SSH drop, noisy PTY flood alongside interactive UI clicks).
+
+**Exit Gate:** Run `apps/hema_demo` on a remote Linux server over real `ssh` with an interactive embedded shell pane, smooth 60–120 fps client animations, and < 10 KB/s idle/interaction bandwidth.
+
+---
+
+## Phase 5 — Cross-OS Reach (`hema-host-web`), Rich Fallbacks & Polish
+**Goal:** Maximize cross-OS compatibility (including Windows on day one), upgrade classic terminal fallback to pixel protocols, and harden performance.
+
+- Build `apps/hema_host_web` using `pkg/ui/web` (WASM) as an installable desktop/mobile **PWA** + tiny WebSocket-to-SSH bridge (Tier 2 mobile & zero-install Windows reach), with touch-responsive `Compact` layouts (drawers, bottom sheets, ≥ 44 pt hit targets).
+- Add `Control.Resume` session resumption (catch-up delta sync across Wi-Fi↔5G / SSH reconnects) and independent multi-client viewports (non-resizing mobile peeks alongside desktop sessions).
+- Standardize high-value technical surfaces in `hema-kit` (`DiffView`, `ApprovalCard`, `StatusInbox`, `MediaPreview`) so remote CLIs/agents render natively across desktop and mobile without brittle hooks.
+- Upgrade `hema-fallback` with Tier 1 & Tier 2 pixel renderers for `Canvas` / `Media`:
+  - **Kitty Graphics Protocol** with `U+10EEEE` Unicode Placeholders (`tmux`-safe) and cached image IDs.
+  - **Sixel** encoder for Windows Terminal ≥ 1.22.
+- Train and embed the v1 static LZ4 dictionary on real `ScenePatch` traces and benchmark wire bandwidth, frame times, and memory footprint.
+- Publish developer onboarding docs ("Build Your First HemaTUI App in 50 Lines of Blood") and evaluate Phase 6 targets: native mobile shells (`pkg/ui/ios` + `pkg/ui/android` with biometric SSH keys & push notifications), sandboxed WASM micro-modules for 0 ms local filtering, and language-agnostic Python/Rust remote SDKs.
+
+**Exit Gate:** Full cross-OS matrix verified (Linux native, macOS Metal, Windows via Web/ConPTY/D3D12, plus Kitty/Windows Terminal/`tmux` fallbacks) with documented benchmarks.

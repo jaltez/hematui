@@ -1,0 +1,25 @@
+Package {
+    name: "hema.host.web"
+    version: "0.1.0"
+    entry: "hema.host.web.main"
+    caps: [.Stdio]
+    ffi: Ffi {
+        symbols: [
+            "open_surface",
+            "close_surface",
+            "step_surface",
+            "edit_surface",
+            "read_surface_*",
+            "hema_*",
+        ]
+    }
+    deps: [
+        Dep { name: "hema.proto", caps: [] }
+        Dep { name: "hema.kernel", caps: [] }
+        Dep { name: "hema.host.core", caps: [] }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.web", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

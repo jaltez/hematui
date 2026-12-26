@@ -1,0 +1,69 @@
+namespace hema.host.core
+
+test "end-to-end wire loopback updates retained tree and settles client springs" {
+    let b1 = hema.kernel.TreeBuilder.new()
+    let _ = b1.push_leaf("header", .Text, hema.proto.NodeProps { text: "HemaTUI", bold: true })
+    let t1 = b1.finish()
+
+    let b2 = hema.kernel.TreeBuilder.new()
+    let _ = b2.push_leaf("header", .Text, hema.proto.NodeProps { text: "HemaTUI", bold: true })
+    let modal_id = b2.push_leaf("palette", .Layer, hema.proto.NodeProps {
+        title: "Command Palette",
+        z_index: 100,
+        enter_motion: .Pop,
+    })
+    let t2 = b2.finish()
+
+    let session = HostSession.new()
+
+    let p1 = hema.kernel.diff_trees(hema.kernel.SceneTree.new(), t1, 1)
+    let f1 = hema.proto.encode_frame(hema.proto.Frame {
+        channel: .Scene,
+        flags: hema.proto.FLAG_COMMIT,
+        stream_id: 0,
+        payload: hema.proto.encode_patch(p1)?,
+    }, true)?
+    let _ = session.apply_wire_frame(f1)?
+    assert session.tree.len() == 1
+    assert session.gen == 1
+
+    let p2 = hema.kernel.diff_trees(t1, t2, 2)
+    let f2 = hema.proto.encode_frame(hema.proto.Frame {
+        channel: .Scene,
+        flags: hema.proto.FLAG_COMMIT,
+        stream_id: 0,
+        payload: hema.proto.encode_patch(p2)?,
+    }, true)?
+    let _ = session.apply_wire_frame(f2)?
+    assert session.tree.len() == 2
+    assert session.gen == 2
+
+    let start_x = session.track_progress(modal_id) ?? -1.0
+    assert start_x == 0.0
+
+    let ticks: u64 = 0
+    while session.tick(1.0 / 60.0) && ticks < 120 {
+        ticks += 1
+    }
+    assert ticks > 5
+    assert ticks < 120
+    let end_x = session.track_progress(modal_id) ?? 0.0
+    assert end_x == 1.0
+}
+
+test "HostSession emulates live Channel.Pty ANSI/VT streams via pkg/vt" {
+    let session = HostSession.new()
+    let ansi_bytes = std.bytes.of_str("\x1b[32mdeploy ok\x1b[0m\r\nready> ")
+    let wire = hema.proto.encode_frame(hema.proto.Frame {
+        channel: .Pty,
+        flags: 0,
+        stream_id: 1,
+        payload: ansi_bytes,
+    }, false)?
+    let _ = session.apply_wire_frame(wire)?
+
+    let lines = session.pty_lines(1, 4)
+    assert lines.len() >= 2
+    assert lines[0].contains("deploy ok")
+    assert lines[1].contains("ready>")
+}

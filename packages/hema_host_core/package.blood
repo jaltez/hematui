@@ -1,0 +1,14 @@
+Package {
+    name: "hema.host.core"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "hema.proto", caps: [] }
+        Dep { name: "hema.kernel", caps: [] }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "vt", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

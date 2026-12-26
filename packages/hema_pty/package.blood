@@ -1,0 +1,13 @@
+Package {
+    name: "hema.pty"
+    version: "0.1.0"
+    caps: [.Env, .Process]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "hema.proto", caps: [] }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "hema.host.core", caps: [] }
+    ]
+}

@@ -1,0 +1,16 @@
+Package {
+    name: "hema.ops"
+    version: "0.1.0"
+    entry: "hema.ops.main"
+    caps: [.Env, .Stdio, .Tty, .Process, .Clock, .Scheduler]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "hema.proto", caps: [] }
+        Dep { name: "hema.kernel", caps: [] }
+        Dep { name: "hema.kit", caps: [] }
+        Dep { name: "hema.app", caps: [.Env, .Stdio, .Tty, .Process, .Clock, .Scheduler], allow_ffi: true }
+        Dep { name: "hema.fallback", caps: [.Env, .Stdio, .Tty], allow_ffi: true }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+}

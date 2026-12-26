@@ -1,0 +1,237 @@
+namespace hema.ops
+
+// HemaOps: Real Git Diff, Fuzzy Command Palette, Approval & Live Shell Console
+// built entirely on `hema.kit` + `hema.app`. Runs identically in native GPU
+// `hema_host`, mobile WASM PWA (`hema_host_web`), and classic terminals.
+
+@derive(Copy, Eq, Show)
+pub enum OpsMsg {
+    NextFile,
+    PrevFile,
+    TogglePalette,
+    FilterGit,
+    ClearFilter,
+    ApproveStage,
+    RejectStage,
+    Quit,
+}
+
+@derive(Eq, Show)
+pub struct RepoEntry {
+    pub status: str,
+    pub path: str,
+}
+
+@derive(Eq, Show)
+pub struct OpsState {
+    pub branch: str,
+    pub files: Vec<RepoEntry>,
+    pub selected: u64 = 0,
+    pub diff_lines: Vec<str>,
+    pub palette_open: bool = false,
+    pub palette_query: str = "",
+    pub stage_decision: str = "pending",
+}
+
+/// Parses `git status --short` output into structured `RepoEntry` rows.
+pub fn parse_git_status(raw: str) -> Vec<RepoEntry> {
+    let out = Vec.new<RepoEntry>()
+    for line in raw.lines() {
+        let trimmed_end = line.trim()
+        if trimmed_end.len() >= 3 {
+            let parts = trimmed_end.split(" ")
+            if parts.len() >= 2 {
+                let st = parts[0].clone()
+                let path = parts[parts.len() - 1].clone()
+                if !path.is_empty() {
+                    out.push(RepoEntry { status: st, path })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collects live repository status & diff preview via OS `git` (never fails hard outside git repos).
+pub fn load_live_repo_state() -> OpsState needs { std.sys.Process } {
+    let branch_cmd = std.sys.Command { args: ["rev-parse", "--abbrev-ref", "HEAD"], ..std.sys.command("git") }
+    let branch = try {
+        let out = std.sys.Process.run(branch_cmd)?
+        let s = std.text.from_utf8_lossy(out.stdout).trim()
+        if s.is_empty() { "main" } else { s }
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => "detached"
+    }
+
+    let status_cmd = std.sys.Command { args: ["status", "--short"], ..std.sys.command("git") }
+    let status_opt: Option<str> = try {
+        let out = std.sys.Process.run(status_cmd)?
+        .Some(std.text.from_utf8_lossy(out.stdout))
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None
+    }
+    let files = match status_opt {
+        .Some(s) => parse_git_status(s)
+        .None => Vec.new<RepoEntry>()
+    }
+
+    let diff_cmd = std.sys.Command { args: ["diff", "--unified=2"], ..std.sys.command("git") }
+    let diff_opt: Option<str> = try {
+        let out = std.sys.Process.run(diff_cmd)?
+        .Some(std.text.from_utf8_lossy(out.stdout))
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None
+    }
+    let diff_lines = Vec.new<str>()
+    match diff_opt {
+        .Some(diff_txt) => {
+            for ln in diff_txt.lines() {
+                if diff_lines.len() >= 18 {
+                    break
+                }
+                diff_lines.push(ln.clone())
+            }
+        }
+        .None => {}
+    }
+    if diff_lines.is_empty() {
+        diff_lines.push("@@ working tree clean or untracked files only @@")
+        diff_lines.push("+Tip: open Remote Shell or click Next File to inspect status")
+    }
+
+    OpsState { branch, files, diff_lines }
+}
+
+pub fn draw(s: OpsState, mut v: hema.kit.View<OpsMsg>) {
+    let file_count = s.files.len()
+    let win = hema.kit.compute_vlist_window(file_count, s.selected, 8, 1)
+    let active_file = if s.selected < file_count { s.files[s.selected].path.clone() } else { "(working tree)" }
+
+    let inbox: Vec<str> = [
+        "ok|branch: ${s.branch}",
+        "run|changed files: ${file_count}",
+        if s.stage_decision == "approved" { "ok|stage approved" } else if s.stage_decision == "rejected" { "err|stage rejected" } else { "run|stage approval pending" },
+    ]
+    let activity: Vec<u16> = [4u16, 8u16, 12u16, 9u16, (file_count % 50 + 5).to_u16()]
+
+    v.col("ops_root", .{ gap: 1 }) { mut v =>
+        v.text("ops_hdr", "HemaOps — Live Git Diff & Approval Console (${s.branch})", .{ bold: true })
+        v.split_h("ops_split", 3400) { mut v =>
+            v.panel("files_panel", "Changed Files (${file_count})") { mut v =>
+                v.row("nav_btns", .{ gap: 1 }) { mut v =>
+                    v.button("prev", "Prev", .PrevFile)
+                    v.button("next", "Next", .NextFile, true)
+                    v.button("cmdp", "Palette", .TogglePalette)
+                }
+                v.vlist("file_vlist", 0) { mut v =>
+                    if file_count == 0 {
+                        v.text("clean", "Working tree clean", .{ dim: true })
+                    } else {
+                        for i in win.first..win.end {
+                            let f = s.files[i]
+                            let marker = if i == s.selected { "▸ " } else { "  " }
+                            v.text("f_${i}", "${marker}[${f.status}] ${f.path}", .{ bold: i == s.selected })
+                        }
+                    }
+                }
+                v.status_inbox("ops_inbox", "Repo Status", move inbox)
+            }
+            v.col("ops_main", .{ gap: 1 }) { mut v =>
+                v.sparkline("act", "Repo Activity", move activity, " files")
+                v.diff_view("git_diff", active_file, s.diff_lines.clone())
+                if s.stage_decision == "pending" {
+                    v.approval_card(
+                        "stage_appr",
+                        hema.kit.ApprovalCardSpec {
+                            title: "Stage & Verify Snapshot",
+                            command: "git add -A && ./scripts/verify-all.sh",
+                            risk_badge: "SAFE",
+                        },
+                        .ApproveStage,
+                        .RejectStage,
+                    )
+                }
+                v.pty_pane("ops_sh", "Repo Shell", 1)
+            }
+        }
+    }
+
+    if s.palette_open {
+        let cmds: Vec<hema.kit.CommandEntry<OpsMsg>> = [
+            hema.kit.CommandEntry { label: "Next Changed File", shortcut: "j", msg: .NextFile },
+            hema.kit.CommandEntry { label: "Previous Changed File", shortcut: "k", msg: .PrevFile },
+            hema.kit.CommandEntry { label: "Filter Git Commands", shortcut: "/", msg: .FilterGit },
+            hema.kit.CommandEntry { label: "Clear Palette Filter", shortcut: "Esc", msg: .ClearFilter },
+            hema.kit.CommandEntry { label: "Approve Git Stage", shortcut: "Enter", msg: .ApproveStage },
+            hema.kit.CommandEntry { label: "Quit HemaOps", shortcut: "q", msg: .Quit },
+        ]
+        v.command_palette("ops_pal", "HemaOps Commands (pkg/fuzzy)", s.palette_query, cmds, .TogglePalette)
+    }
+}
+
+pub fn update(mut s: OpsState, move msg: OpsMsg) -> hema.app.AppAction {
+    match move msg {
+        .NextFile => {
+            if !s.files.is_empty() && s.selected + 1 < s.files.len() {
+                s.selected += 1
+            }
+            .Redraw
+        }
+        .PrevFile => {
+            if s.selected > 0 {
+                s.selected -= 1
+            }
+            .Redraw
+        }
+        .TogglePalette => {
+            s.palette_open = !s.palette_open
+            .Redraw
+        }
+        .FilterGit => {
+            s.palette_query = "git"
+            .Redraw
+        }
+        .ClearFilter => {
+            s.palette_query = ""
+            .Redraw
+        }
+        .ApproveStage => {
+            s.stage_decision = "approved"
+            .Redraw
+        }
+        .RejectStage => {
+            s.stage_decision = "rejected"
+            .Redraw
+        }
+        .Quit => .Quit
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, hema.proto.WireError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, pty.PtySys } {
+        let args = std.os.args()
+        let initial = load_live_repo_state()
+        let pty_cfg = hema.app.PtyShellConfig { stream_id: 1, program: "/bin/sh", args: Vec.new<str>(), rows: 16, cols: 80 }
+
+        if args.len() > 0 && args[0] == "--auto" {
+            return hema.app.run_auto(move initial, "HemaOps", pty_cfg, draw, update)?
+        }
+        if args.len() > 0 && (args[0] == "--interactive" || args[0] == "-i") {
+            let st = initial
+            let status = hema.app.run_classic_interactive(mut st, "HemaOps", draw, update)
+            return if status == 0 { 0u8 } else { 1u8 }
+        }
+        if args.len() > 0 && args[0] == "--proto" {
+            hema.app.serve_proto_with_live_pty(move initial, pty_cfg, draw, update)?
+            return 0u8
+        }
+
+        // Snapshot preview mode (safe in headless CI)
+        let v = hema.kit.View.new<OpsMsg>()
+        draw(initial, mut v)
+        let (tree, actions) = v.finish()
+        let rendered = hema.fallback.render_snapshot_text(tree, actions, 96, 26)
+        std.sys.Stdio.write_out("HemaOps Live Snapshot (branch=${initial.branch}, files=${initial.files.len()}):\n${rendered}\n")?
+        0u8
+    }
+}

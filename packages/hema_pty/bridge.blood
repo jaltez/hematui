@@ -1,0 +1,57 @@
+namespace hema.pty
+
+/// Bridges a real OS pseudo-terminal (`pkg/pty`: POSIX PTY on Linux/macOS, ConPTY on Windows)
+/// directly to `hema.proto.Channel.Pty` frames.
+pub linear struct PtyBridge {
+    pub stream_id: u16,
+    priv inner: pty.Pty,
+}
+
+pub fn PtyBridge.spawn(
+    stream_id: u16,
+    program: str,
+    args: [str],
+    rows: u16 = 24,
+    cols: u16 = 80,
+) -> PtyBridge needs { pty.PtySys } fails { std.sys.IoError } {
+    let opts = pty.SpawnOptions.new(pty.WinSize.new(rows, cols))
+    let inner = pty.Pty.spawn(program, args, opts)?
+    PtyBridge { stream_id, inner }
+}
+
+/// Reads available PTY output within `timeout_ms` and wraps it into a `Channel.Pty` Frame.
+pub fn PtyBridge.read_frame(
+    mut b: PtyBridge,
+    timeout_ms: u64,
+) -> Option<hema.proto.Frame> needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let n = try { b.inner.read_within(mut buf, std.time.millis(timeout_ms.to_i64()))? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => 0u64
+        _ => ?
+    }
+    if n == 0 {
+        return .None
+    }
+    .Some(hema.proto.Frame {
+        channel: .Pty,
+        flags: 0,
+        stream_id: b.stream_id,
+        payload: std.bytes.Bytes.into_vec(move buf),
+    })
+}
+
+pub fn PtyBridge.write_input(
+    mut b: PtyBridge,
+    bytes: [u8],
+) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    b.inner.write_all(bytes)?
+}
+
+pub fn PtyBridge.resize(b: PtyBridge, rows: u16, cols: u16) needs { pty.PtySys } fails { std.sys.IoError } {
+    b.inner.resize(pty.WinSize.new(rows, cols))?
+}
+
+pub fn PtyBridge.close(move b: PtyBridge) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    let PtyBridge { inner, .. } = move b
+    pty.Pty.close(move inner)
+}

@@ -1,0 +1,28 @@
+name: HemaTUI CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: Blood Check, Lint, Formal Proofs, Native & WASM E2E
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang, LLD (wasm-ld) & Node
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld nodejs
+
+      - name: Install Blood 0.0.23
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Run Full 10-Stage Verification Suite
+        run: ./scripts/verify-all.sh

@@ -1,0 +1,306 @@
+namespace hema.host
+
+@derive(Copy, Eq, Show)
+pub enum HostMsg {
+    Click(hema.proto.ActionId),
+    SendPtyPreset { stream_id: u16, preset: u8 },
+    ToggleDrawer,
+    Poll,
+    Quit,
+}
+
+/// Maps compact `SendPtyPreset` IDs to live terminal commands sent over `Channel.Pty`.
+pub fn pty_preset_bytes(preset: u8) -> Vec<u8> {
+    match preset {
+        1 => std.bytes.of_str("uname -a\n")
+        2 => std.bytes.of_str("ls -la\n")
+        3 => [3u8] // Ctrl-C (SIGINT)
+        _ => std.bytes.of_str("\n")
+    }
+}
+
+/// Renders a retained `hema.host.core.HostSession` scene graph directly onto
+/// Blood's native GPU `ui.View<HostMsg>`, adapting semantically between
+/// `Wide` desktop layouts and `Compact` mobile drawer/sheet layouts while driving
+/// animations from live `pkg/motion` spring tracks and colored `pkg/vt` panes.
+pub fn render_session(session: hema.host.core.HostSession, mut v: ui.View<HostMsg>) {
+    let t = ui.Theme.dark()
+    let pad_pt: f32 = if session.viewport.class == .Compact { 10.0 } else { 16.0 }
+    let root_style = v.style(ui.Style {
+        bg: .Some(t.bg),
+        pad: ui.Insets.all(pad_pt),
+    })
+
+    v.col("hema_root", ui.Box { h: .Fill, gap: 10.0, style: root_style }) { mut v =>
+        let roots = session.tree.children_of(.None)
+        for root in roots {
+            render_gpu_node(session, root, t, mut v, 0)
+        }
+    }
+}
+
+priv fn render_gpu_node(
+    session: hema.host.core.HostSession,
+    node: hema.proto.SceneNode,
+    t: ui.Theme,
+    mut v: ui.View<HostMsg>,
+    depth: u16,
+) {
+    if depth >= hema.proto.MAX_SCENE_DEPTH {
+        return
+    }
+    let key = "n_${node.id.raw}"
+    let children = session.tree.children_of(.Some(node.id))
+    let compact = session.viewport.class == .Compact
+    let gap_pt = (node.props.gap.to_u64() * 8).to_f32()
+    let pad_pt = (node.props.pad.to_u64() * 12).to_f32()
+
+    match node.kind {
+        .Box => {
+            let st = if node.props.border {
+                v.style(ui.Style {
+                    bg: .Some(t.surface),
+                    border: .Some(t.border),
+                    radius: 8.0,
+                    pad: ui.Insets.all(if pad_pt > 0.0 { pad_pt } else { 12.0 }),
+                })
+            } else {
+                v.style(ui.Style { pad: ui.Insets.all(pad_pt) })
+            }
+            if node.props.dir == .Row && !compact {
+                v.row(key, ui.Box { gap: gap_pt, style: st }) { mut v =>
+                    if !node.props.title.is_empty() {
+                        v.text("${key}_t", node.props.title, ui.StyleId.none())
+                    }
+                    for ch in children {
+                        render_gpu_node(session, ch, t, mut v, depth + 1)
+                    }
+                }
+            } else {
+                v.col(key, ui.Box { gap: gap_pt, style: st }) { mut v =>
+                    if !node.props.title.is_empty() {
+                        v.text("${key}_t", node.props.title, ui.StyleId.none())
+                    }
+                    for ch in children {
+                        render_gpu_node(session, ch, t, mut v, depth + 1)
+                    }
+                }
+            }
+        }
+        .Split => {
+            if compact && children.len() >= 2 {
+                v.col(key, ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                    let btn_lbl = if session.drawer_open { "Hide Sidebar" } else { "Show Sidebar" }
+                    v.button("${key}_drawer_btn", btn_lbl, HostMsg.ToggleDrawer)
+                    if session.drawer_open {
+                        render_gpu_node(session, children[0], t, mut v, depth + 1)
+                    }
+                    for i in 1..children.len() {
+                        render_gpu_node(session, children[i], t, mut v, depth + 1)
+                    }
+                }
+            } else {
+                v.row(key, ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                    for ch in children {
+                        render_gpu_node(session, ch, t, mut v, depth + 1)
+                    }
+                }
+            }
+        }
+        .Layer => {
+            let progress = session.track_progress(node.id) ?? 1.0
+            let clamped = if progress < 0.0 { 0.0f32 } else if progress > 1.0 { 1.0f32 } else { progress }
+            let layer_style = v.style(ui.Style {
+                bg: .Some(t.surface),
+                border: .Some(t.border),
+                radius: if compact { 16.0 } else { 12.0 },
+                pad: ui.Insets.all(16.0),
+                opacity: clamped,
+                overlay: true,
+            })
+            v.col(key, ui.Box { gap: 8.0, style: layer_style }) { mut v =>
+                if !node.props.title.is_empty() {
+                    v.text("${key}_title", node.props.title, ui.StyleId.none())
+                }
+                for ch in children {
+                    render_gpu_node(session, ch, t, mut v, depth + 1)
+                }
+            }
+        }
+        .Text => {
+            v.text(key, node.props.text, ui.StyleId.none())
+        }
+        .Button => {
+            match node.props.action_id {
+                .Some(aid) => {
+                    v.button(key, node.props.text, HostMsg.Click(aid))
+                }
+                .None => {
+                    v.text(key, node.props.text, ui.StyleId.none())
+                }
+            }
+        }
+        .PtyPane => {
+            let sid = node.props.pty_stream_id
+            let pane_style = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(0x090d14u32, 1.0)),
+                border: .Some(t.border),
+                radius: 8.0,
+                pad: ui.Insets.all(12.0),
+            })
+            v.col(key, ui.Box { h: .Fill, gap: 4.0, style: pane_style }) { mut v =>
+                let heading = if node.props.title.is_empty() { "Terminal" } else { node.props.title }
+                v.row("${key}_bar", ui.Box { gap: 8.0 }) { mut v =>
+                    v.text("${key}_hdr", "${heading} [pty#${sid}]", ui.StyleId.none())
+                    v.button("${key}_uname", "uname", HostMsg.SendPtyPreset { stream_id: sid, preset: 1 })
+                    v.button("${key}_ls", "ls", HostMsg.SendPtyPreset { stream_id: sid, preset: 2 })
+                    v.button("${key}_ctrlc", "^C", HostMsg.SendPtyPreset { stream_id: sid, preset: 3 })
+                }
+                let styled_rows = session.pty_styled_rows(sid, 10)
+                if !styled_rows.is_empty() {
+                    for i in 0..styled_rows.len() {
+                        let row = styled_rows[i]
+                        if !row.text.is_empty() || row.has_cursor {
+                            let line_str = if row.has_cursor { "${row.text}▌" } else { row.text }
+                            let st = match row.fg_rgb {
+                                .Some(rgb) => v.style(ui.Style { color: .Some(ui.Color.from_rgb(rgb, 1.0)) })
+                                .None => ui.StyleId.none()
+                            }
+                            v.text("${key}_vt_${i}", line_str, st)
+                        }
+                    }
+                } else if !node.props.lines.is_empty() {
+                    for i in 0..node.props.lines.len() {
+                        v.text("${key}_ln_${i}", node.props.lines[i], ui.StyleId.none())
+                    }
+                } else {
+                    v.text("${key}_empty", "(embedded VT100/PTY stream ready)", ui.StyleId.none())
+                }
+            }
+        }
+        .Input => {
+            let inp_style = v.style(ui.Style {
+                bg: .Some(t.bg),
+                border: .Some(t.border),
+                radius: 6.0,
+                pad: ui.Insets.all(8.0),
+            })
+            v.col(key, ui.Box { style: inp_style }) { mut v =>
+                v.text("${key}_v", "${node.props.title}: ${node.props.text}", ui.StyleId.none())
+            }
+        }
+        .VList => {
+            v.col(key, ui.Box { gap: gap_pt }) { mut v =>
+                for ch in children {
+                    render_gpu_node(session, ch, t, mut v, depth + 1)
+                }
+            }
+        }
+        .Canvas => {
+            let c_style = v.style(ui.Style {
+                bg: .Some(t.surface),
+                border: .Some(t.border),
+                radius: 8.0,
+                pad: ui.Insets.all(10.0),
+            })
+            v.col(key, ui.Box { gap: 6.0, style: c_style }) { mut v =>
+                let latest = if node.props.series.is_empty() {
+                    ""
+                } else {
+                    " — ${node.props.series[node.props.series.len() - 1]}${node.props.badge}"
+                }
+                v.text("${key}_lbl", "${node.props.title}${latest}", ui.StyleId.none())
+                let max_v: u16 = 1
+                for pt in node.props.series {
+                    if pt > max_v { max_v = pt }
+                }
+                let bar_color = ui.Color.from_rgb(0x38bdf8u32, 1.0)
+                v.row("${key}_bars", ui.Box { gap: 4.0 }) { mut v =>
+                    for i in 0..node.props.series.len() {
+                        let h_px = ((node.props.series[i].to_u64() * 44) / max_v.to_u64()).to_f32()
+                        let bar_h = if h_px < 4.0 { 4.0f32 } else { h_px }
+                        let bar_st = v.style(ui.Style { bg: .Some(bar_color), radius: 2.0 })
+                        v.col("${key}_b_${i}", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: bar_h }, style: bar_st }) { mut _v => }
+                    }
+                }
+            }
+        }
+        .Media => {
+            v.text(key, "[Media Asset]", ui.StyleId.none())
+        }
+        .DiffView => {
+            let diff_style = v.style(ui.Style {
+                bg: .Some(t.surface),
+                border: .Some(t.border),
+                radius: 8.0,
+                pad: ui.Insets.all(10.0),
+            })
+            let add_st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x4ade80u32, 1.0)) })
+            let del_st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xf87171u32, 1.0)) })
+            let hdr_st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x38bdf8u32, 1.0)) })
+            v.col(key, ui.Box { gap: 2.0, style: diff_style }) { mut v =>
+                v.text("${key}_f", "diff: ${node.props.title}", ui.StyleId.none())
+                for i in 0..node.props.lines.len() {
+                    let ln = node.props.lines[i]
+                    let st = if ln.starts_with("+") {
+                        add_st
+                    } else if ln.starts_with("-") {
+                        del_st
+                    } else if ln.starts_with("@@") {
+                        hdr_st
+                    } else {
+                        ui.StyleId.none()
+                    }
+                    v.text("${key}_l_${i}", ln, st)
+                }
+            }
+        }
+        .ApprovalCard => {
+            let card_style = v.style(ui.Style {
+                bg: .Some(t.surface),
+                border: .Some(ui.Color.from_rgb(0xf59e0bu32, 1.0)),
+                radius: 10.0,
+                pad: ui.Insets.all(12.0),
+            })
+            v.col(key, ui.Box { gap: 8.0, style: card_style }) { mut v =>
+                let tag = if node.props.badge.is_empty() { "" } else { "[${node.props.badge}] " }
+                v.text("${key}_hdr", "${tag}${node.props.title}", ui.StyleId.none())
+                v.text("${key}_cmd", node.props.text, ui.StyleId.none())
+                v.row("${key}_btns", ui.Box { gap: 8.0 }) { mut v =>
+                    match node.props.action_id {
+                        .Some(aid) => v.button("${key}_ok", "Approve", HostMsg.Click(aid))
+                        .None => {}
+                    }
+                    match node.props.secondary_action_id {
+                        .Some(aid) => v.button("${key}_no", "Reject", HostMsg.Click(aid))
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .StatusInbox => {
+            let inbox_style = v.style(ui.Style {
+                bg: .Some(t.surface),
+                border: .Some(t.border),
+                radius: 8.0,
+                pad: ui.Insets.all(10.0),
+            })
+            v.col(key, ui.Box { gap: 4.0, style: inbox_style }) { mut v =>
+                v.text("${key}_h", node.props.title, ui.StyleId.none())
+                for i in 0..node.props.lines.len() {
+                    let item = node.props.lines[i]
+                    let label = if item.starts_with("ok|") {
+                        "✓ ${item[3..]}"
+                    } else if item.starts_with("err|") {
+                        "✗ ${item[4..]}"
+                    } else if item.starts_with("run|") {
+                        "● ${item[4..]}"
+                    } else {
+                        "• ${item}"
+                    }
+                    v.text("${key}_i_${i}", label, ui.StyleId.none())
+                }
+            }
+        }
+    }
+}

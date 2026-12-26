@@ -1,0 +1,129 @@
+namespace hema.fallback
+
+@derive(Copy, Eq, Show)
+enum FallbackMsg {
+    ClickInc,
+    OpenPalette,
+    Approve,
+    Reject,
+}
+
+@derive(Copy, Eq, Show)
+struct FallbackState {
+    count: u64 = 0,
+    palette_open: bool = false,
+}
+
+priv fn draw_test_app(s: FallbackState, mut v: hema.kit.View<FallbackMsg>) {
+    v.split_h("split", 3500) { mut v =>
+        v.panel("left", "Services") { mut v =>
+            v.text("cnt", "Count: ${s.count}", .{ bold: true })
+            v.button("btn", "Add", .ClickInc, true)
+            v.button("pal_btn", "Palette", .OpenPalette)
+            v.status_inbox("inbox", "Status", ["ok|api healthy", "run|syncing"])
+        }
+        v.col("right", .{ gap: 0 }) { mut v =>
+            v.sparkline("lat", "Latency", [10u16, 25u16, 50u16, 80u16, 40u16], "ms")
+            v.diff_view("diff", "main.blood", ["@@ -1,1 +1,1 @@", "-old", "+new"])
+            v.approval_card("appr", hema.kit.ApprovalCardSpec { title: "Deploy", command: "kubectl apply", risk_badge: "HIGH" }, .Approve, .Reject)
+            v.pty_pane("pty", "Shell", 1)
+        }
+    }
+    if s.palette_open {
+        v.layer("pal", "Palette", 100, .Pop) { mut v =>
+            v.text("hint", "Run command...", .{ dim: true })
+        }
+    }
+}
+
+test "fallback renders sparkline, diff, approval card, inbox, pty, and modal via pkg/tui" {
+    let s_base = FallbackState { count: 0, palette_open: false }
+    let hv_base = hema.kit.View.new<FallbackMsg>()
+    draw_test_app(s_base, mut hv_base)
+    let (tree_base, actions_base) = hv_base.finish()
+
+    let base_rendered = render_snapshot_text(tree_base, actions_base, 96, 30)
+    assert base_rendered.contains("Services")
+    assert base_rendered.contains("Latency: 40ms")
+    assert base_rendered.contains("diff: main.blood")
+    assert base_rendered.contains("[HIGH] Deploy")
+    assert base_rendered.contains("✓ api healthy")
+    assert base_rendered.contains("Shell [pty#1]")
+
+    let s_modal = FallbackState { count: 0, palette_open: true }
+    let hv_modal = hema.kit.View.new<FallbackMsg>()
+    draw_test_app(s_modal, mut hv_modal)
+    let (tree_modal, actions_modal) = hv_modal.finish()
+    let modal_rendered = render_snapshot_text(tree_modal, actions_modal, 96, 30)
+    assert modal_rendered.contains("Palette")
+    assert modal_rendered.contains("Run command...")
+}
+
+test "fallback stacks Split vertically on narrow mobile SSH terminals (Termux/Moshi 42 cols)" {
+    let s = FallbackState { count: 2, palette_open: false }
+    let hv = hema.kit.View.new<FallbackMsg>()
+    draw_test_app(s, mut hv)
+    let (tree, actions) = hv.finish()
+
+    let narrow = render_snapshot_text(tree, actions, 42, 32)
+    assert narrow.contains("Services")
+    assert narrow.contains("Count: 2")
+    assert narrow.contains("Latency: 40ms")
+    assert narrow.contains("[HIGH] Deploy")
+}
+
+test "fallback dispatches interactive Enter key press to HemaTUI button action" {
+    let s = FallbackState { count: 0, palette_open: false }
+    let app = tui.TestApp.new<FallbackMsg>(80, 20)
+
+    let _ = app.draw() { mut tv =>
+        let hv = hema.kit.View.new<FallbackMsg>()
+        draw_test_app(s, mut hv)
+        let (tree, actions) = hv.finish()
+        render_scene(tree, actions, mut tv, 80)
+    }
+    assert app.contains("Count: 0")
+
+    if app.press(terminal.KEY_ENTER, 0) is .Some(i) {
+        let msg = app.rt.view.msgs[i]
+        match msg {
+            .ClickInc => s.count += 1
+            .OpenPalette => s.palette_open = !s.palette_open
+            .Approve | .Reject => {}
+        }
+    }
+
+    let _ = app.draw() { mut tv =>
+        let hv = hema.kit.View.new<FallbackMsg>()
+        draw_test_app(s, mut hv)
+        let (tree, actions) = hv.finish()
+        render_scene(tree, actions, mut tv, 80)
+    }
+    assert app.contains("Count: 1")
+}
+
+test "Kitty Graphics + U+10EEEE Unicode Placeholders and Sixel encoders emit valid escapes" {
+    assert encode_base64(std.bytes.of_str("Man")) == "TWFu"
+    assert encode_base64(std.bytes.of_str("A")) == "QQ=="
+
+    let rgb: Vec<u8> = [255u8, 0u8, 128u8, 0u8, 255u8, 64u8]
+    let upload = encode_kitty_rgb_upload(42, 2, 1, 2, 1, rgb)
+    assert upload.starts_with("\x1b_Ga=T,f=24,t=d,q=2,U=1,i=42,s=2,v=1,c=2,r=1;")
+    assert upload.ends_with("\x1b\\")
+
+    let grid = encode_kitty_placeholder_grid(42, 3, 2)
+    assert grid.starts_with("\x1b[38;2;0;0;42m")
+    assert grid.ends_with("\x1b[39m")
+
+    let sixel = encode_sixel_sparkline([10u16, 40u16, 90u16, 20u16])
+    assert sixel.starts_with("\x1bPq")
+    assert sixel.ends_with("\x1b\\")
+
+    // Tier dispatch routes Kitty -> U+10EEEE, Sixel -> DCS q, SubcellTui -> Unicode blocks
+    let k_out = render_sparkline_for_tier(.Kitty, 7, [10u16, 40u16, 90u16])
+    assert k_out.starts_with("\x1b_Ga=T,") && k_out.ends_with("\x1b[39m")
+    let s_out = render_sparkline_for_tier(.Sixel, 7, [10u16, 40u16, 90u16])
+    assert s_out.starts_with("\x1bPq")
+    let u_out = render_sparkline_for_tier(.SubcellTui, 7, [10u16, 40u16, 90u16])
+    assert u_out.contains("▁") && u_out.contains("█")
+}

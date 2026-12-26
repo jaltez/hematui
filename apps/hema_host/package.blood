@@ -1,0 +1,17 @@
+Package {
+    name: "hema.host"
+    version: "0.1.0"
+    entry: "hema.host.main"
+    caps: [.Env, .Stdio, .Process, .Clock, .Scheduler]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "hema.proto", caps: [] }
+        Dep { name: "hema.kernel", caps: [] }
+        Dep { name: "hema.host.core", caps: [] }
+        Dep { name: "hema.transport", caps: [.Stdio, .Process, .Clock] }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

@@ -1,0 +1,126 @@
+namespace hema.transport
+
+test "parse_probe_reply recognizes HemaProto, Kitty, Sixel DA1, and plain DA1" {
+    assert parse_probe_reply(std.bytes.of_str("\x1b_HEMA;v=1;caps=gpu,motion\x1b\\")) == .Some(.RecvHemaAck)
+    assert parse_probe_reply(std.bytes.of_str("\x1b_Gi=1;OK\x1b\\")) == .Some(.RecvKittyCap)
+    assert parse_probe_reply(std.bytes.of_str("\x1b[?62;4;22c")) == .Some(.RecvSixelCap)
+    assert parse_probe_reply(std.bytes.of_str("\x1b[?62;22c")) == .Some(.RecvDa1)
+    assert parse_probe_reply(std.bytes.of_str("ordinary text")) == .None
+}
+
+test "build_ssh_command constructs safe argv with ProxyJump and POSIX quoting" {
+    let target = SshTarget {
+        destination: "ops@prod.example.com",
+        port: .Some(2222),
+        proxy_jump: .Some("bastion.example.com"),
+        identity_file: .Some("/home/u/.ssh/id_ed25519"),
+        remote_argv: ["hema_demo", "--proto", "hello 'world'"],
+    }
+    let cmd = build_ssh_command(target)
+    assert cmd.program == "ssh"
+    assert cmd.args[0] == "-T"
+    assert cmd.args[1] == "-e"
+    assert cmd.args[2] == "none"
+    assert cmd.args[3] == "-p"
+    assert cmd.args[4] == "2222"
+    assert cmd.args[5] == "-J"
+    assert cmd.args[6] == "bastion.example.com"
+    assert cmd.args[7] == "-i"
+    assert cmd.args[8] == "/home/u/.ssh/id_ed25519"
+    assert cmd.args[9] == "--"
+    assert cmd.args[10] == "ops@prod.example.com"
+    assert cmd.args[11] == "'hema_demo' '--proto' 'hello '\\''world'\\'''"
+}
+
+test "property: FrameStream reassembles arbitrarily fragmented multi-frame SSH streams" {
+    verify.property(seed: 9001, trials: 80) { mut t =>
+        let expected = Vec.new<hema.proto.Frame>()
+        let wire_all = std.bytes.Bytes.with_capacity(512)
+        let n_frames = 1 + t.pick(4)
+
+        for i in 0..n_frames {
+            let ch = hema.proto.Channel.from_u8(t.pick(5).to_u8()) ?? .Scene
+            let plen = t.pick(96)
+            let payload = Vec.with_capacity<u8>(plen)
+            for _ in 0..plen {
+                payload.push(t.pick(256).to_u8())
+            }
+            let frame = hema.proto.Frame {
+                channel: ch,
+                flags: hema.proto.FLAG_COMMIT,
+                stream_id: i.to_u16(),
+                payload,
+            }
+            let encoded = try { hema.proto.encode_frame(frame, t.pick(2) == 1)? } catch {
+                hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => Vec.new<u8>()
+            }
+            wire_all.push_bytes(encoded)
+            expected.push(move frame)
+        }
+
+        let stream = FrameStream.new()
+        let decoded = Vec.new<hema.proto.Frame>()
+        let raw = wire_all.view_of()
+        let pos: u64 = 0
+        let ok = true
+
+        while pos < raw.len() && ok {
+            let step = 1 + t.pick(11)
+            let end = if pos + step > raw.len() { raw.len() } else { pos + step }
+            stream.push_bytes(raw[pos..end])
+            pos = end
+            while ok {
+                let next: Option<hema.proto.Frame> = try { stream.next_frame()? } catch {
+                    hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => {
+                        ok = false
+                        .None
+                    }
+                }
+                match next {
+                    .Some(f) => decoded.push(move f)
+                    .None => break
+                }
+            }
+        }
+
+        ok && stream.buffered_len() == 0 && decoded == expected
+    }
+}
+
+test "live OS pipe loopback sends and receives LZ4 HemaProto frames across child process" {
+    provide { std.sys.Host } {
+        let child = spawn_local("cat", [])?
+        let stream = FrameStream.new()
+
+        let body = std.bytes.Bytes.with_capacity(128)
+        for _ in 0..8u64 {
+            body.push_str("hematui-pipe-frame-")
+        }
+        let sent = hema.proto.Frame {
+            channel: .Scene,
+            flags: hema.proto.FLAG_COMMIT,
+            stream_id: 3,
+            payload: std.bytes.Bytes.into_vec(move body),
+        }
+
+        let received = Vec.new<hema.proto.Frame>()
+        let step_ok: Option<bool> = try {
+            send_frame_to_child(mut child, sent, true)?
+            child.close_stdin()
+            let attempts: u64 = 0
+            while received.is_empty() && attempts < 20 {
+                let batch = pump_frames_from_child(mut child, mut stream, 50_000_000)?
+                for f in move batch {
+                    received.push(move f)
+                }
+                attempts += 1
+            }
+            true
+        }
+        let _ = child.close_exit()?
+        assert step_ok == .Some(true)
+
+        assert received.len() == 1
+        assert received[0] == sent
+    }
+}

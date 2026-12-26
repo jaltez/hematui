@@ -1,0 +1,25 @@
+namespace hema.kernel
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BackendMode {
+    Auto,
+    ForceProto,
+    ForceKitty,
+    ForceSixel,
+    ForceSubcellTui,
+}
+
+/// Resolves the active render tier from user override + completed handshake state.
+pub fn select_tier(mode: BackendMode, hs: hema.proto.HandshakeState) -> hema.proto.RenderTier {
+    match mode {
+        .ForceProto => .HemaProto
+        .ForceKitty => .Kitty
+        .ForceSixel => .Sixel
+        .ForceSubcellTui => .SubcellTui
+        .Auto => match hs.phase {
+            .HemaActive => .HemaProto
+            .FallbackActive => hs.tier
+            _ => .SubcellTui
+        }
+    }
+}

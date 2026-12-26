@@ -1,0 +1,188 @@
+namespace hema.demo
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Increment,
+    TogglePalette,
+    ApproveDeploy,
+    RejectDeploy,
+    Quit,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeployDecision {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+@derive(Copy, Eq, Show)
+pub struct State {
+    pub count: u64 = 0,
+    pub palette_open: bool = false,
+    pub deploy: DeployDecision = .Pending,
+}
+
+pub fn draw(s: State, mut v: hema.kit.View<Msg>) {
+    let inbox_items: Vec<str> = match s.deploy {
+        .Pending => ["ok|hema_proto proofs green", "run|awaiting deploy approval", "ok|ssh mux 0% packet loss"]
+        .Approved => ["ok|hema_proto proofs green", "ok|staging deploy approved", "ok|ssh mux 0% packet loss"]
+        .Rejected => ["ok|hema_proto proofs green", "err|staging deploy rejected", "ok|ssh mux 0% packet loss"]
+    }
+    let latency: Vec<u16> = [12u16, 15u16, 22u16, 19u16, 38u16, 24u16, (14 + (s.count % 25)).to_u16()]
+    let diff_lines: Vec<str> = [
+        "@@ -18,3 +18,4 @@ fn encode_frame",
+        " let flags = frame.flags",
+        "-let compressed = raw",
+        "+let compressed = lz4.compress_block_with_dict(raw, dict)?",
+    ]
+
+    v.col("root", .{ gap: 1 }) { mut v =>
+        v.text("banner", "HemaTUI v0.1 — Blood Terminal 2.0 Agent & Ops Workbench", .{ bold: true })
+        v.split_h("workspace", 3500) { mut v =>
+            v.panel("controls", "Controls & Inbox") { mut v =>
+                v.text("counter", "Ticks: ${s.count}", .{ bold: true })
+                v.button("inc", "Sample Metric (+1)", .Increment, true)
+                v.button("pal", if s.palette_open { "Close Palette" } else { "Open Palette" }, .TogglePalette)
+                v.status_inbox("inbox", "Status Inbox", move inbox_items)
+            }
+            v.col("main_pane", .{ gap: 1 }) { mut v =>
+                v.sparkline("lat", "SSH Frame Latency", move latency, "ms")
+                v.diff_view("diff", "packages/hema_proto/frame.blood", move diff_lines)
+                if s.deploy == .Pending {
+                    v.approval_card(
+                        "appr",
+                        hema.kit.ApprovalCardSpec {
+                            title: "Approve Canary Rollout",
+                            command: "blood run deploy --env staging --canary 25%",
+                            risk_badge: "MED",
+                        },
+                        .ApproveDeploy,
+                        .RejectDeploy,
+                    )
+                }
+                v.pty_pane("shell", "Remote Shell", 1)
+            }
+        }
+    }
+    if s.palette_open {
+        v.layer("palette", "Command Palette", 100, .Pop) { mut v =>
+            v.text("hint", "Spring-animated overlay (pkg/motion POP.enter)", .{ dim: true })
+            v.button("close", "Dismiss", .TogglePalette)
+        }
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg) -> hema.app.AppAction {
+    match move msg {
+        .Increment => {
+            s.count += 1
+            .Redraw
+        }
+        .TogglePalette => {
+            s.palette_open = !s.palette_open
+            .Redraw
+        }
+        .ApproveDeploy => {
+            s.deploy = .Approved
+            .Redraw
+        }
+        .RejectDeploy => {
+            s.deploy = .Rejected
+            .Redraw
+        }
+        .Quit => .Quit
+    }
+}
+
+priv fn run_snapshot_demo() needs { std.sys.Stdio } fails { std.sys.IoError, hema.proto.WireError } {
+    let srv = hema.app.AppServer.new<State, Msg>(State {})
+    let desktop = hema.host.core.HostSession.new()
+
+    let wire1 = srv.emit_delta(draw)?
+    let _ = desktop.apply_wire_frame(wire1)?
+
+    let resp1 = srv.handle_frame(hema.proto.Frame {
+        channel: .Input,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_input(.ClickAction(hema.proto.ActionId.new(0))),
+    }, draw, update)?
+    let wire2_len = if !resp1.is_empty() {
+        let _ = desktop.apply_wire_frame(resp1[0])?
+        resp1[0].len()
+    } else {
+        0u64
+    }
+
+    let resp2 = srv.handle_frame(hema.proto.Frame {
+        channel: .Input,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_input(.ClickAction(hema.proto.ActionId.new(1))),
+    }, draw, update)?
+    let wire3_len = if !resp2.is_empty() {
+        let _ = desktop.apply_wire_frame(resp2[0])?
+        resp2[0].len()
+    } else {
+        0u64
+    }
+
+    let resume_resp = srv.handle_frame(hema.proto.Frame {
+        channel: .Control,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_control(.Resume {
+            session_id: srv.session.session_id,
+            client_id: hema.proto.ClientId.new(2),
+            last_acked_gen: 1,
+            viewport: hema.proto.ViewportProfile.mobile(44, 24, 390, 844),
+        }),
+    }, draw, update)?
+    let resume_bytes = if resume_resp.len() >= 2 { resume_resp[1].len() } else { 0u64 }
+
+    let spring_frames: u64 = 0
+    while desktop.tick(1.0 / 60.0) && spring_frames < 120 {
+        spring_frames += 1
+    }
+
+    let fallback_wide = hema.fallback.render_snapshot_text(srv.session.current, srv.actions, 92, 26)
+
+    std.sys.Stdio.write_out("=== HemaTUI Terminal 2.0 Workbench (Dual-Pipeline Showcase) ===\n")?
+    std.sys.Stdio.write_out("1) HemaProto Resumable Wire Sync (LZ4 + Static UI Dictionary):\n")?
+    std.sys.Stdio.write_out("   - Gen 1 (initial full workbench): wire=${wire1.len()}B\n")?
+    std.sys.Stdio.write_out("   - Gen 2 (metric click delta):     wire=${wire2_len}B\n")?
+    std.sys.Stdio.write_out("   - Gen 3 (palette modal delta):    wire=${wire3_len}B\n")?
+    std.sys.Stdio.write_out("   - Mobile Control.Resume (gen 1->3 catch-up delta): wire=${resume_bytes}B\n")?
+    std.sys.Stdio.write_out("   - Client HostSession: ${desktop.tree.len()} retained nodes, gen=${desktop.gen}, spring settled in ${spring_frames} frames @ 60 fps\n\n")?
+    std.sys.Stdio.write_out("2) Classic Terminal Fallback (pkg/tui 92x26):\n")?
+    std.sys.Stdio.write_out("${fallback_wide}\n")?
+    std.sys.Stdio.write_out("Modes: --auto (zero-flag handshake) | --interactive (-i) | --proto (live multiplexed PTY) | --snapshot\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, hema.proto.WireError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, pty.PtySys } {
+        let args = std.os.args()
+        let pty_cfg = hema.app.PtyShellConfig {
+            stream_id: 1,
+            program: "/bin/sh",
+            args: Vec.new<str>(),
+            rows: 16,
+            cols: 80,
+        }
+        if args.len() > 0 && args[0] == "--auto" {
+            return hema.app.run_auto(State {}, "HemaTUI Workbench", pty_cfg, draw, update)?
+        }
+        if args.len() > 0 && (args[0] == "--interactive" || args[0] == "-i") {
+            let state = State {}
+            let status = hema.app.run_classic_interactive(mut state, "HemaTUI Workbench", draw, update)
+            return if status == 0 { 0u8 } else { 1u8 }
+        }
+        if args.len() > 0 && args[0] == "--proto" {
+            hema.app.serve_proto_with_live_pty(State {}, pty_cfg, draw, update)?
+            return 0u8
+        }
+        run_snapshot_demo()?
+        0u8
+    }
+}

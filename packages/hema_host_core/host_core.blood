@@ -1,0 +1,239 @@
+namespace hema.host.core
+
+@derive(Copy, Eq, Show)
+pub struct MotionTrack {
+    pub node_id: hema.proto.NodeId,
+    pub preset: hema.proto.MotionPreset,
+    pub value: motion.Value,
+}
+
+/// Live client-side VT500/xterm terminal emulator attached to one `Channel.Pty` stream.
+/// Powered by pure-Blood `pkg/vt` (`caps: []`, zero FFI, works on native AND WebAssembly).
+pub struct PtyTerminalSlot {
+    pub stream_id: u16,
+    pub term: vt.Terminal,
+}
+
+/// Styled row snapshot extracted from `vt.Terminal` for GPU/WASM rendering.
+@derive(Eq, Show)
+pub struct PtyStyledRow {
+    pub text: str,
+    pub fg_rgb: Option<u32>,
+    pub has_cursor: bool,
+    pub cursor_col: u16,
+}
+
+priv fn ansi_index_to_rgb(idx: u8) -> u32 {
+    match idx {
+        0 => 0x1e293bu32
+        1 => 0xf87171u32
+        2 => 0x4ade80u32
+        3 => 0xfacc15u32
+        4 => 0x60a5fau32
+        5 => 0xc084fcu32
+        6 => 0x22d3eeu32
+        7 => 0xe2e8f0u32
+        8 => 0x64748bu32
+        9 => 0xfca5a5u32
+        10 => 0x86efacu32
+        11 => 0xfde047u32
+        12 => 0x93c5fdu32
+        13 => 0xd8b4feu32
+        14 => 0x67e8f9u32
+        _ => 0xf8fafcu32
+    }
+}
+
+priv fn vt_color_to_rgb(c: vt.Color) -> Option<u32> {
+    match c {
+        .Default => .None
+        .Indexed(idx) => .Some(ansi_index_to_rgb(idx))
+        .Rgb { r, g, b } => .Some((r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32())
+    }
+}
+
+/// Pure client-side compositor core:
+/// - Syncs retained `SceneTree` over `HemaProto` (including `Control.ResumeAck`)
+/// - Drives 60-120 fps closed-form springs via `pkg/motion`
+/// - Tracks responsive `ViewportProfile` + local 0ms mobile drawer state
+/// - Emulates embedded `PtyPane` byte streams locally via `pkg/vt`
+pub struct HostSession {
+    pub session_id: hema.proto.SessionId,
+    pub gen: u64,
+    pub tree: hema.kernel.SceneTree,
+    pub tracks: Vec<MotionTrack>,
+    pub viewport: hema.proto.ViewportProfile,
+    pub drawer_open: bool,
+    pub ptys: Vec<PtyTerminalSlot>,
+}
+
+pub fn HostSession.new() -> HostSession {
+    HostSession {
+        session_id: hema.proto.SessionId.new(0),
+        gen: 0,
+        tree: hema.kernel.SceneTree.new(),
+        tracks: Vec.new<MotionTrack>(),
+        viewport: hema.proto.ViewportProfile.desktop(120, 36, 1280, 800),
+        drawer_open: false,
+        ptys: Vec.new<PtyTerminalSlot>(),
+    }
+}
+
+pub fn HostSession.with_viewport(viewport: hema.proto.ViewportProfile) -> HostSession {
+    let s = HostSession.new()
+    s.viewport = viewport
+    s
+}
+
+pub fn HostSession.toggle_drawer(mut s: HostSession) {
+    s.drawer_open = !s.drawer_open
+}
+
+pub fn HostSession.spring_for(preset: hema.proto.MotionPreset) -> motion.Spring {
+    match preset {
+        .Instant => motion.INSTANT.enter
+        .Pop => motion.POP.enter
+        .Snap => motion.SNAP.enter
+        .Glide => motion.GLIDE.enter
+        .Crisp => motion.SWIFT.enter
+        .Exit => motion.POP.exit
+    }
+}
+
+priv fn HostSession.trigger_motion(mut s: HostSession, id: hema.proto.NodeId, preset: hema.proto.MotionPreset) {
+    let target_start: f32 = if s.viewport.reduced_motion { 1.0f32 } else { 0.0f32 }
+    for tr in mut s.tracks {
+        if tr.node_id == id {
+            let v = tr.value
+            motion.retarget(mut v, 1.0)
+            tr.value = v
+            tr.preset = preset
+            return
+        }
+    }
+    let v = motion.rest(target_start)
+    motion.retarget(mut v, 1.0)
+    s.tracks.push(MotionTrack { node_id: id, preset, value: v })
+}
+
+/// Feeds raw VT/ANSI bytes from `Channel.Pty` into the matching client-side `vt.Terminal`.
+pub fn HostSession.feed_pty(mut s: HostSession, stream_id: u16, bytes: [u8]) {
+    for slot in mut s.ptys {
+        if slot.stream_id == stream_id {
+            slot.term.feed(bytes)
+            return
+        }
+    }
+    let term = vt.Terminal.new(16, 80)
+    term.feed(bytes)
+    s.ptys.push(PtyTerminalSlot { stream_id, term })
+}
+
+/// Extracts up to `max_rows` visible lines from a client-side `vt.Terminal` slot.
+pub fn HostSession.pty_lines(s: HostSession, stream_id: u16, max_rows: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    for slot in s.ptys {
+        if slot.stream_id == stream_id {
+            let total = slot.term.rows()
+            let limit = if max_rows < total { max_rows } else { total }
+            for r in 0..limit {
+                out.push(slot.term.row_text(r))
+            }
+            return out
+        }
+    }
+    out
+}
+
+/// Extracts styled rows (dominant ANSI/RGB foreground color + live cursor position)
+/// from a client-side `vt.Terminal` slot for rich GPU/WASM `PtyPane` rendering.
+pub fn HostSession.pty_styled_rows(s: HostSession, stream_id: u16, max_rows: u64) -> Vec<PtyStyledRow> {
+    let out = Vec.new<PtyStyledRow>()
+    for slot in s.ptys {
+        if slot.stream_id == stream_id {
+            let total = slot.term.rows()
+            let limit = if max_rows < total { max_rows } else { total }
+            let cur = slot.term.cursor()
+            for r in 0..limit {
+                let text = slot.term.row_text(r)
+                let fg_rgb: Option<u32> = .None
+                if !text.is_empty() {
+                    let st = slot.term.style_at(r, 0)
+                    fg_rgb = vt_color_to_rgb(st.fg.to_color())
+                }
+                let has_cursor = cur.row == r
+                out.push(PtyStyledRow {
+                    text,
+                    fg_rgb,
+                    has_cursor,
+                    cursor_col: cur.col.to_u16(),
+                })
+            }
+            return out
+        }
+    }
+    out
+}
+
+/// Applies one decoded `hema.proto.Frame` (Scene, Pty, or Control).
+pub fn HostSession.apply_frame(mut s: HostSession, frame: hema.proto.Frame) fails { hema.proto.WireError } {
+    match frame.channel {
+        .Scene => {
+            let patch = hema.proto.decode_patch(frame.payload)?
+            s.gen = patch.gen
+            for op in patch.ops {
+                match op {
+                    .Animate { id, preset, .. } => s.trigger_motion(id, preset)
+                    _ => {}
+                }
+            }
+            hema.kernel.apply_patch(mut s.tree, patch)
+        }
+        .Pty => {
+            s.feed_pty(frame.stream_id, frame.payload)
+        }
+        .Control => {
+            let ctrl = hema.proto.decode_control(frame.payload)?
+            match ctrl {
+                .ResumeAck { session_id, current_gen, .. } => {
+                    s.session_id = session_id
+                    if current_gen > s.gen {
+                        s.gen = current_gen
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Input | .Assets => {}
+    }
+}
+
+/// Decode a binary HemaProto frame, apply it, and return bytes consumed.
+pub fn HostSession.apply_wire_frame(mut s: HostSession, wire: [u8]) -> u64 fails { hema.proto.WireError } {
+    let (frame, consumed) = hema.proto.decode_frame(wire)?
+    s.apply_frame(frame)?
+    consumed
+}
+
+/// Step all client-side motion springs by `dt_s` seconds (e.g. 1/60 or 1/120).
+pub fn HostSession.tick(mut s: HostSession, dt_s: f32) -> bool {
+    let any_moving = false
+    for tr in mut s.tracks {
+        let spring = HostSession.spring_for(tr.preset)
+        let v = tr.value
+        if motion.advance(mut v, spring, dt_s, 0.005) {
+            any_moving = true
+        }
+        tr.value = v
+    }
+    any_moving
+}
+
+pub fn HostSession.track_progress(s: HostSession, id: hema.proto.NodeId) -> Option<f32> {
+    for tr in s.tracks {
+        if tr.node_id == id {
+            return .Some(tr.value.x)
+        }
+    }
+    .None
+}

@@ -1,0 +1,75 @@
+namespace hema.demo
+
+test "resumable HemaProto workbench via hema.app handles ClickAction, ApprovalCard, and Control.Resume" {
+    let srv = hema.app.AppServer.new<State, Msg>(State {})
+    let desktop = hema.host.core.HostSession.new()
+    let mobile = hema.host.core.HostSession.with_viewport(hema.proto.ViewportProfile.mobile(44, 24, 390, 844))
+
+    let f1 = srv.emit_delta(draw)?
+    let _ = desktop.apply_wire_frame(f1)?
+    let _ = mobile.apply_wire_frame(f1)?
+    assert desktop.gen == 1
+    assert mobile.gen == 1
+
+    let r1 = srv.handle_frame(hema.proto.Frame {
+        channel: .Input,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_input(.ClickAction(hema.proto.ActionId.new(0))),
+    }, draw, update)?
+    assert r1.len() == 1
+    let _ = desktop.apply_wire_frame(r1[0])?
+    assert srv.state.count == 1
+
+    let r2 = srv.handle_frame(hema.proto.Frame {
+        channel: .Input,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_input(.ClickAction(hema.proto.ActionId.new(2))),
+    }, draw, update)?
+    assert r2.len() == 1
+    let _ = desktop.apply_wire_frame(r2[0])?
+    assert srv.state.deploy == .Approved
+
+    let r3 = srv.handle_frame(hema.proto.Frame {
+        channel: .Input,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_input(.ClickAction(hema.proto.ActionId.new(1))),
+    }, draw, update)?
+    assert r3.len() == 1
+    let _ = desktop.apply_wire_frame(r3[0])?
+    assert srv.state.palette_open
+
+    let resume_out = srv.handle_frame(hema.proto.Frame {
+        channel: .Control,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_control(.Resume {
+            session_id: srv.session.session_id,
+            client_id: hema.proto.ClientId.new(2),
+            last_acked_gen: 1,
+            viewport: mobile.viewport,
+        }),
+    }, draw, update)?
+    assert resume_out.len() == 2
+    for w in resume_out {
+        let _ = mobile.apply_wire_frame(w)?
+    }
+    assert mobile.gen == desktop.gen
+    assert mobile.tree.len() == desktop.tree.len()
+
+    let ticks: u64 = 0
+    while mobile.tick(1.0 / 60.0) && ticks < 120 {
+        ticks += 1
+    }
+    assert ticks > 5 && ticks < 120
+
+    let _ = srv.handle_frame(hema.proto.Frame {
+        channel: .Input,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_input(.Close),
+    }, draw, update)?
+    assert srv.closed
+}

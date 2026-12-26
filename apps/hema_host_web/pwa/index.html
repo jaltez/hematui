@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0e14" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="./manifest.json" />
+  <title>HemaTUI — Terminal 2.0 (WASM PWA)</title>
+  <style>
+    :root { color-scheme: dark; --bg: #0b0e14; --surface: #131924; --border: #232d3f; --fg: #e5ecf4; --accent: #38bdf8; --ok: #4ade80; --warn: #f59e0b; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; overflow: hidden; display: flex; flex-direction: column; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; background: var(--surface); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+    .brand { font-weight: 700; letter-spacing: 0.02em; font-size: 14px; }
+    .bar { display: flex; align-items: center; gap: 8px; flex: 1; max-width: 680px; }
+    .pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); color: var(--accent); white-space: nowrap; }
+    .pill.live { color: var(--ok); border-color: rgba(74, 222, 128, 0.35); }
+    .pill.warn { color: var(--warn); border-color: rgba(245, 158, 11, 0.35); }
+    input, button { font: inherit; font-size: 13px; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; min-height: 38px; }
+    button.primary { background: var(--accent); color: #05131d; font-weight: 600; border: none; cursor: pointer; }
+    #stage { position: relative; flex: 1; width: 100%; overflow: hidden; background: #070a0f; }
+    #hema-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: manipulation; }
+    #hema-controls { position: absolute; inset: 0; pointer-events: none; }
+    #hema-controls button { position: absolute; background: transparent; border: 1px solid transparent; border-radius: 6px; color: transparent; cursor: pointer; pointer-events: auto; min-height: 0; padding: 0; }
+    #hema-controls button:focus-visible { outline: 2px solid var(--accent); }
+  </style>
+</head>
+<body>
+  <header>
+    <span class="brand">HemaTUI <small style="opacity:0.7">Terminal 2.0</small></span>
+    <div class="bar">
+      <input id="ws-url" style="flex:1;min-width:160px" aria-label="WebSocket-to-SSH bridge URL" />
+      <button class="primary" id="connect-btn">Connect</button>
+    </div>
+    <span class="pill" id="status-badge">Loading WASM…</span>
+    <span class="pill" id="vp-badge">Viewport</span>
+  </header>
+  <div id="stage">
+    <canvas id="hema-canvas" aria-label="HemaTUI GPU Surface"></canvas>
+    <div id="hema-controls" aria-label="Interactive controls"></div>
+  </div>
+  <footer style="display:flex;gap:8px;padding:8px 12px;background:var(--surface);border-top:1px solid var(--border)">
+    <input id="pty-input" style="flex:1;font-family:ui-monospace,Menlo,monospace" placeholder="Type shell command to stream over Channel.Pty (Enter to send)…" aria-label="Remote PTY command input" />
+    <button class="primary" id="pty-send">Send to PTY</button>
+  </footer>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,27 @@
+namespace hema.transport
+
+/// In-band APC capability probe paired with a standard DA1 sentinel so classic
+/// terminals answer immediately and never stall waiting for timeout.
+pub const HEMA_APC_PROBE: str = "\x1b_HEMA;v=1;caps=?\x1b\\\x1b[c"
+pub const HEMA_APC_ACK_PREFIX: str = "\x1b_HEMA;v=1;"
+pub const HEMA_BINARY_MAGIC: str = "HEMA\x00\x01"
+
+/// Parses a terminal capability reply chunk into a HandshakeEvent.
+/// Recognizes HemaProto APC acks, Kitty Graphics replies, Sixel DA1 (;4), and plain DA1.
+pub fn parse_probe_reply(reply: [u8]) -> Option<hema.proto.HandshakeEvent> {
+    let text = std.text.from_utf8_lossy(reply)
+    if text.contains("HEMA;v=1;") {
+        return .Some(.RecvHemaAck)
+    }
+    if text.contains("\x1b_G") && text.contains("OK") {
+        return .Some(.RecvKittyCap)
+    }
+    // Standard DA1 reply: ESC [ ? <params> c (param 4 signals Sixel support)
+    if text.contains("\x1b[?") && text.contains("c") {
+        if text.contains(";4;") || text.contains(";4c") {
+            return .Some(.RecvSixelCap)
+        }
+        return .Some(.RecvDa1)
+    }
+    .None
+}

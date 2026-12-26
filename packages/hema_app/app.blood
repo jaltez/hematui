@@ -1,0 +1,215 @@
+namespace hema.app
+
+/// Action returned by an application's `update` handler.
+@derive(Copy, Eq, Hash, Show)
+pub enum AppAction {
+    Redraw,
+    Quit,
+}
+
+/// Generic, resumable, multi-client HemaProto application server.
+/// Wraps any Elm-style Blood app (`State` + `Msg` + `draw` + `update`) with:
+/// - Retained scene diffing & LZ4 wire framing (`Channel.Scene`)
+/// - Resumable Scene-Graph SSP history & `Control.Resume` catch-up (`Channel.Control`)
+/// - Independent multi-client viewports (`Hello`, `ViewportChanged`, `AckGen`)
+/// - Semantic `InputEvent` dispatch (`ClickAction`, `Key`, `Close`)
+pub struct AppServer<S, Msg> {
+    pub state: S,
+    pub session: hema.kernel.SessionServer,
+    pub actions: Vec<Msg>,
+    pub closed: bool,
+}
+
+pub fn AppServer.new<S, Msg>(
+    move initial: S,
+    session_id: hema.proto.SessionId = hema.proto.SessionId.new(1),
+    history_cap: u64 = 16,
+) -> AppServer<S, Msg> {
+    AppServer<S, Msg> {
+        state: initial,
+        session: hema.kernel.SessionServer.new(session_id, history_cap),
+        actions: Vec.new<Msg>(),
+        closed: false,
+    }
+}
+
+/// Renders the current state via `draw`, commits into `SessionServer` history,
+/// and encodes the resulting minimal delta as an LZ4-compressed `Channel.Scene` frame.
+pub fn AppServer.emit_delta<S, Msg: std.Storable>(
+    mut srv: AppServer<S, Msg>,
+    draw: |S, mut hema.kit.View<Msg>| -> () from { draw },
+) -> Vec<u8> fails { hema.proto.WireError } {
+    let v = hema.kit.View.new<Msg>()
+    draw(srv.state, mut v)
+    let (next_tree, next_actions) = v.finish()
+    let patch = srv.session.commit(move next_tree)
+    srv.actions = move next_actions
+
+    let payload = hema.proto.encode_patch(patch)?
+    hema.proto.encode_frame(hema.proto.Frame {
+        channel: .Scene,
+        flags: hema.proto.FLAG_COMMIT,
+        stream_id: 0,
+        payload,
+    }, true)?
+}
+
+/// Processes one incoming `hema.proto.Frame` (`Input` or `Control`) and returns
+/// all response wire frames (`ScenePatch` delta, `ResumeAck` + catch-up delta, or `Pong`).
+pub fn AppServer.handle_frame<S, Msg: std.Clone + std.Storable>(
+    mut srv: AppServer<S, Msg>,
+    frame: hema.proto.Frame,
+    draw: |S, mut hema.kit.View<Msg>| -> () from { draw },
+    update: |mut S, move Msg| -> AppAction,
+) -> Vec<Vec<u8>> fails { hema.proto.WireError } {
+    let responses = Vec.new<Vec<u8>>()
+    match frame.channel {
+        .Input => {
+            let ev = hema.proto.decode_input(frame.payload)?
+            match ev {
+                .ClickAction(aid) => {
+                    let idx = aid.raw.to_u64()
+                    if idx < srv.actions.len() {
+                        let msg = srv.actions[idx].clone()
+                        match update(mut srv.state, move msg) {
+                            .Quit => srv.closed = true
+                            .Redraw => responses.push(srv.emit_delta(draw)?)
+                        }
+                    }
+                }
+                .Key { code, .. } => {
+                    if code == 113 {
+                        srv.closed = true
+                    }
+                }
+                .Close => {
+                    srv.closed = true
+                }
+                .Resize { .. } | .SplitDragged { .. } | .TextChanged { .. } => {}
+            }
+        }
+        .Control => {
+            let ctrl = hema.proto.decode_control(frame.payload)?
+            match ctrl {
+                .Hello { client_id, viewport, .. } => {
+                    let (patch, was_delta) = srv.session.attach_or_resume(client_id, 0, viewport)
+                    responses.push(hema.proto.encode_frame(hema.proto.Frame {
+                        channel: .Control,
+                        flags: 0,
+                        stream_id: 0,
+                        payload: hema.proto.encode_control(.ResumeAck {
+                            session_id: srv.session.session_id,
+                            current_gen: srv.session.gen,
+                            was_delta,
+                        }),
+                    }, false)?)
+                    responses.push(hema.proto.encode_frame(hema.proto.Frame {
+                        channel: .Scene,
+                        flags: hema.proto.FLAG_COMMIT,
+                        stream_id: 0,
+                        payload: hema.proto.encode_patch(patch)?,
+                    }, true)?)
+                }
+                .Resume { client_id, last_acked_gen, viewport, .. } => {
+                    let (patch, was_delta) = srv.session.attach_or_resume(client_id, last_acked_gen, viewport)
+                    responses.push(hema.proto.encode_frame(hema.proto.Frame {
+                        channel: .Control,
+                        flags: 0,
+                        stream_id: 0,
+                        payload: hema.proto.encode_control(.ResumeAck {
+                            session_id: srv.session.session_id,
+                            current_gen: srv.session.gen,
+                            was_delta,
+                        }),
+                    }, false)?)
+                    if !patch.ops.is_empty() {
+                        responses.push(hema.proto.encode_frame(hema.proto.Frame {
+                            channel: .Scene,
+                            flags: hema.proto.FLAG_COMMIT,
+                            stream_id: 0,
+                            payload: hema.proto.encode_patch(patch)?,
+                        }, true)?)
+                    }
+                }
+                .AckGen { client_id, gen } => {
+                    srv.session.ack_gen(client_id, gen)
+                }
+                .ViewportChanged { client_id, viewport } => {
+                    srv.session.update_viewport(client_id, viewport)
+                }
+                .Ping { seq } => {
+                    responses.push(hema.proto.encode_frame(hema.proto.Frame {
+                        channel: .Control,
+                        flags: 0,
+                        stream_id: 0,
+                        payload: hema.proto.encode_control(.Pong { seq }),
+                    }, false)?)
+                }
+                .Shutdown { .. } => {
+                    srv.closed = true
+                }
+                .ResumeAck { .. } | .WindowUpdate { .. } | .Pong { .. } => {}
+            }
+        }
+        .Scene | .Pty | .Assets => {}
+    }
+    responses
+}
+
+/// Runs a live framed binary `HemaProto` server over `stdin`/`stdout` (local pipe or SSH).
+/// Optionally emits `initial_extra_frames` (e.g. initial `Channel.Pty` bytes) right after Gen 1.
+pub fn serve_proto_stdio<S, Msg: std.Clone + std.Storable>(
+    move initial: S,
+    draw: |S, mut hema.kit.View<Msg>| -> () from { draw },
+    update: |mut S, move Msg| -> AppAction,
+    initial_extra_frames: Vec<Vec<u8>> = Vec.new<Vec<u8>>(),
+) needs { std.sys.Stdio } fails { std.sys.IoError, hema.proto.WireError } {
+    let srv = AppServer.new<S, Msg>(move initial)
+    let first = srv.emit_delta(draw)?
+    std.sys.Stdio.write_out(first)?
+    for extra in initial_extra_frames {
+        std.sys.Stdio.write_out(extra)?
+    }
+
+    let stream = hema.transport.FrameStream.new()
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    while !srv.closed {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 {
+            break
+        }
+        stream.push_bytes(buf.view_of())
+        while !srv.closed {
+            match stream.next_frame()? {
+                .Some(frame) => {
+                    let out_frames = srv.handle_frame(frame, draw, update)?
+                    for wire in out_frames {
+                        std.sys.Stdio.write_out(wire)?
+                    }
+                }
+                .None => break
+            }
+        }
+    }
+}
+
+/// Runs the exact same HemaTUI app interactively inside any classic terminal via `hema.fallback`.
+pub fn run_classic_interactive<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+    mut state: S,
+    title: str,
+    draw: |S, mut hema.kit.View<Msg>| -> (),
+    update: |mut S, move Msg| -> AppAction,
+) -> i32 needs { std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    hema.fallback.run_interactive(
+        mut state,
+        title,
+        draw,
+        { mut s, move msg =>
+            match update(mut s, move msg) {
+                .Redraw => .Redraw
+                .Quit => .Quit
+            }
+        },
+    )
+}

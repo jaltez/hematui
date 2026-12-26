@@ -1,0 +1,11 @@
+Package {
+    name: "hema.proto"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "lz4", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

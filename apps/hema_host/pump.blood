@@ -1,0 +1,237 @@
+namespace hema.host
+
+/// Runs a live, bidirectional `HemaProto` I/O worker against an `IoChild` (either
+/// a local binary or `ssh -T`), bridging `tx_to_child` (encoded frames from the UI)
+/// and `rx_sink` (decoded `hema.proto.Frame`s pushed to the UI).
+pub fn pump_child_io_loop(
+    move child: std.sys.IoChild,
+    tx_to_child: std.sync.Channel<Vec<u8>>,
+    move rx_sink: std.sync.Sink<hema.proto.Frame>,
+) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    defer std.sync.Sink.release(move rx_sink)
+    let stream = hema.transport.FrameStream.new()
+    let done = false
+
+    let _ok: Option<bool> = try {
+        while !done {
+            // 1. Flush all pending UI -> Child frames (InputEvent, Control, Pty keystrokes)
+            while !done {
+                match tx_to_child.try_recv() {
+                    .Ok(wire) => {
+                        child.write_all(wire)?
+                    }
+                    .Err(.Empty) => break
+                    .Err(.Closed) => {
+                        done = true
+                        break
+                    }
+                }
+            }
+            if done {
+                break
+            }
+
+            // 2. Poll Child -> UI frames (16 ms bounded timeout for 60 fps responsiveness)
+            let batch = hema.transport.pump_frames_from_child(mut child, mut stream, 16_000_000)?
+            for frame in move batch {
+                if rx_sink.try_send(move frame) is .Err(.Closed { .. }) {
+                    done = true
+                    break
+                }
+            }
+
+            if child.try_wait()?.is_some() {
+                let tail = hema.transport.pump_frames_from_child(mut child, mut stream, 5_000_000)?
+                for frame in move tail {
+                    let _ = rx_sink.try_send(move frame)
+                }
+                break
+            }
+        }
+        true
+    }
+
+    child.close_stdin()
+    child.close_exit()?
+}
+
+priv fn push_encoded_frame(sink: std.sync.Sink<Vec<u8>>, frame: hema.proto.Frame) {
+    let encoded: Option<Vec<u8>> = try { .Some(hema.proto.encode_frame(frame, false)?) } catch {
+        hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => .None
+    }
+    if encoded is .Some(wire) {
+        let _ = sink.try_send(move wire)
+    }
+}
+
+/// Launches a live native GPU `hema-host` window (macOS Metal / Linux wgpu / Windows D3D12)
+/// driven by `ui.app.Runner` and a background `PoolTasks` I/O worker talking to any
+/// local or `ssh -T` HemaProto child process.
+pub fn run_live_window_with_child(
+    move child: std.sys.IoChild,
+    window_title: str,
+) -> u8 needs { std.sys.Process, std.tasks.Tasks, ui.WindowHost } {
+    let tx_ch = std.sync.Channel.new<Vec<u8>>(64)
+    let rx_ch = std.sync.Channel.new<hema.proto.Frame>(64)
+    let handoff = std.sync.Channel.new<std.sys.IoChild>(1)
+    let tx_sink = tx_ch.sink()
+
+    match handoff.try_send(move child) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => item.abort()
+        .Err(.Closed { item }) => item.abort()
+    }
+
+    let desktop_vp = hema.proto.ViewportProfile.desktop(120, 36, 1080, 720)
+    push_encoded_frame(tx_sink, hema.proto.Frame {
+        channel: .Control,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_control(.Hello {
+            protocol_version: hema.proto.PROTOCOL_VERSION,
+            client_id: hema.proto.ClientId.new(1),
+            viewport: desktop_vp,
+        }),
+    })
+
+    let exit_code: u8 = 0
+    scope {
+        let io_task = fork {
+            let rxs = rx_ch.sink()
+            match handoff.try_recv() {
+                .Ok(c) => {
+                    let _exit = try { pump_child_io_loop(move c, tx_ch, move rxs)? } catch {
+                        std.sys.IoError { .. } => std.sys.Exit.Unknown
+                    }
+                }
+                .Err(.Empty) | .Err(.Closed) => {
+                    std.sync.Sink.release(move rxs)
+                }
+            }
+        }
+
+        let r = ui.app.Runner.open<ui.app.Main, HostMsg>()
+        defer r.close()
+        r.set_idle_wait_ms(16)
+
+        let session = hema.host.core.HostSession.with_viewport(desktop_vp)
+        let opened = false
+        let clean = true
+        defer { if !clean { r.abort_turn() } }
+
+        while !r.should_exit() {
+            // Drain incoming HemaProto frames (Scene deltas, Pty bytes, Control acks)
+            let dirty = false
+            let drained: u64 = 0
+            while drained < 64 {
+                match rx_ch.try_recv() {
+                    .Ok(frame) => {
+                        drained += 1
+                        let applied = try { session.apply_frame(frame)?; true } catch {
+                            hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => false
+                        }
+                        if applied {
+                            dirty = true
+                        }
+                    }
+                    .Err(.Empty) => break
+                    .Err(.Closed) => break
+                }
+            }
+            if session.tick(1.0 / 60.0) {
+                dirty = true
+            }
+            if dirty && opened {
+                r.invalidate_all()
+            }
+
+            clean = false
+            r.sh.clear()
+            r.sh.window(ui.app.MAIN, window_title, 1080.0, 720.0)
+            r.reconcile_windows()
+            if !opened {
+                if !r.is_open(ui.app.MAIN) {
+                    clean = true
+                    exit_code = 2u8
+                    break
+                }
+                opened = true
+            }
+
+            let pump = r.begin_pre_shell()
+            loop {
+                match move pump {
+                    .Done => {
+                        if r.is_post_route() { break }
+                        if r.check_quit_after_step() {
+                            clean = true
+                            r.request_quit()
+                            break
+                        }
+                        let qp = r.maybe_queue_quit()
+                        if !(qp is .Done) {
+                            pump = move qp
+                            continue
+                        }
+                        r.reconcile_wakes()
+                        r.begin_post_route()
+                        pump = r.poll_and_begin_route()
+                    }
+                    .Draw { slot } => {
+                        let leased = r.take_slot(slot)
+                        if move leased is .Some(lw) {
+                            defer r.restore_slot(slot, move lw)
+                            render_session(session, mut lw.session.scene.draft)
+                        }
+                        pump = r.after_draw()
+                    }
+                    .On { slot, msg } => {
+                        let sink = r.begin_on_any(slot)
+                        match move msg {
+                            .Click(aid) => {
+                                push_encoded_frame(tx_sink, hema.proto.Frame {
+                                    channel: .Input,
+                                    flags: 0,
+                                    stream_id: 0,
+                                    payload: hema.proto.encode_input(.ClickAction(aid)),
+                                })
+                            }
+                            .SendPtyPreset { stream_id, preset } => {
+                                push_encoded_frame(tx_sink, hema.proto.Frame {
+                                    channel: .Pty,
+                                    flags: 0,
+                                    stream_id,
+                                    payload: pty_preset_bytes(preset),
+                                })
+                            }
+                            .ToggleDrawer => session.toggle_drawer()
+                            .Poll => {}
+                            .Quit => sink.quit()
+                        }
+                        pump = r.end_on_any(slot, move sink)
+                    }
+                    .ShellChange { .. } => {
+                        pump = .Done
+                    }
+                }
+            }
+            clean = true
+        }
+
+        push_encoded_frame(tx_sink, hema.proto.Frame {
+            channel: .Input,
+            flags: 0,
+            stream_id: 0,
+            payload: hema.proto.encode_input(.Close),
+        })
+        std.sync.Sink.release(move tx_sink)
+        std.sync.Channel.close(tx_ch)
+        std.sync.Channel.close(rx_ch)
+        let _ = std.tasks.Task.join_ok(move io_task)
+    }
+
+    std.sync.Channel.close_drain(move handoff) { move c => c.abort() }
+    std.sync.Channel.release(move tx_ch)
+    std.sync.Channel.release(move rx_ch)
+    exit_code
+}

@@ -1,0 +1,22 @@
+namespace hema.kit
+
+/// Visible index window for virtualized lists/tables (`VList`), keeping scene-graph
+/// node counts O(viewport) even for 100,000+ log or diff rows.
+@derive(Copy, Eq, Hash, Show)
+pub struct VListWindow {
+    pub first: u64,
+    pub end: u64,
+    pub total: u64,
+    pub offset: u64,
+}
+
+pub fn compute_vlist_window(total: u64, scroll_offset: u64, viewport_rows: u64, overscan: u64 = 2) -> VListWindow {
+    if total == 0 || viewport_rows == 0 {
+        return VListWindow { first: 0, end: 0, total, offset: 0 }
+    }
+    let clamped_offset = if scroll_offset >= total { total - 1 } else { scroll_offset }
+    let first = if clamped_offset > overscan { clamped_offset - overscan } else { 0u64 }
+    let raw_end = clamped_offset + viewport_rows + overscan
+    let end = if raw_end > total { total } else { raw_end }
+    VListWindow { first, end, total, offset: clamped_offset }
+}

@@ -1,0 +1,103 @@
+namespace hema.proto
+
+/// Pure priority + credit-based multiplexer state machine.
+/// Guarantees Control/Input/Scene are never starved by Pty/Assets bursts.
+@derive(Copy, Eq, Hash, Show)
+pub struct MuxState {
+    pub control_queued: u8 = 0,
+    pub input_queued: u8 = 0,
+    pub scene_queued: u8 = 0,
+    pub pty_queued: u8 = 0,
+    pub assets_queued: u8 = 0,
+    pub pty_credits: u8 = 2,
+    pub asset_credits: u8 = 1,
+    pub max_queue: u8 = 2,
+    pub max_credits: u8 = 3,
+    pub last_sent: Option<Channel> = .None,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MuxAction {
+    Enqueue(Channel),
+    GrantPtyCredit,
+    GrantAssetCredit,
+    SendNext,
+}
+
+pub fn MuxState.new(max_queue: u8, max_credits: u8) -> MuxState {
+    MuxState {
+        pty_credits: max_credits,
+        asset_credits: if max_credits > 0 { 1 } else { 0 },
+        max_queue,
+        max_credits,
+    }
+}
+
+pub fn MuxState.next_channel(m: MuxState) -> Option<Channel> {
+    if m.control_queued > 0 {
+        .Some(.Control)
+    } else if m.input_queued > 0 {
+        .Some(.Input)
+    } else if m.scene_queued > 0 {
+        .Some(.Scene)
+    } else if m.pty_queued > 0 && m.pty_credits > 0 {
+        .Some(.Pty)
+    } else if m.assets_queued > 0 && m.asset_credits > 0 {
+        .Some(.Assets)
+    } else {
+        .None
+    }
+}
+
+pub fn MuxState.step(m: MuxState, a: MuxAction) -> Option<MuxState> {
+    match a {
+        .Enqueue(ch) => match ch {
+            .Control if m.control_queued < m.max_queue => .Some(MuxState { control_queued: m.control_queued + 1, ..m })
+            .Input if m.input_queued < m.max_queue => .Some(MuxState { input_queued: m.input_queued + 1, ..m })
+            .Scene if m.scene_queued < m.max_queue => .Some(MuxState { scene_queued: m.scene_queued + 1, ..m })
+            .Pty if m.pty_queued < m.max_queue => .Some(MuxState { pty_queued: m.pty_queued + 1, ..m })
+            .Assets if m.assets_queued < m.max_queue => .Some(MuxState { assets_queued: m.assets_queued + 1, ..m })
+            _ => .None
+        }
+        .GrantPtyCredit => if m.pty_credits < m.max_credits {
+            .Some(MuxState { pty_credits: m.pty_credits + 1, ..m })
+        } else {
+            .None
+        }
+        .GrantAssetCredit => if m.asset_credits < m.max_credits {
+            .Some(MuxState { asset_credits: m.asset_credits + 1, ..m })
+        } else {
+            .None
+        }
+        .SendNext => match m.next_channel() {
+            .Some(.Control) => .Some(MuxState {
+                control_queued: m.control_queued - 1,
+                last_sent: .Some(.Control),
+                ..m
+            })
+            .Some(.Input) => .Some(MuxState {
+                input_queued: m.input_queued - 1,
+                last_sent: .Some(.Input),
+                ..m
+            })
+            .Some(.Scene) => .Some(MuxState {
+                scene_queued: m.scene_queued - 1,
+                last_sent: .Some(.Scene),
+                ..m
+            })
+            .Some(.Pty) => .Some(MuxState {
+                pty_queued: m.pty_queued - 1,
+                pty_credits: m.pty_credits - 1,
+                last_sent: .Some(.Pty),
+                ..m
+            })
+            .Some(.Assets) => .Some(MuxState {
+                assets_queued: m.assets_queued - 1,
+                asset_credits: m.asset_credits - 1,
+                last_sent: .Some(.Assets),
+                ..m
+            })
+            .None => .None
+        }
+    }
+}

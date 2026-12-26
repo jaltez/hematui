@@ -1,0 +1,41 @@
+namespace hema.fallback
+
+/// Runs any Elm-style HemaTUI application interactively inside a classic terminal
+/// using Blood's `pkg/tui` + `pkg/terminal` runtime (keyboard Tab/Enter/Space, mouse
+/// clicks, automatic resize, clean quit on `q` or Ctrl-C).
+pub fn run_interactive<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+    mut state: S,
+    title: str,
+    draw_hema: |S, mut hema.kit.View<Msg>| -> (),
+    on_msg: |mut S, move Msg| -> tui.Action,
+) -> i32 needs { std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let config = tui.RunConfig { title: title.clone() }
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(32)
+    defer std.sync.Channel.release(inbox)
+
+    tui.run(
+        mut rt,
+        mut state,
+        config,
+        wake,
+        inbox,
+        { mut s, mut tv =>
+            let hv = hema.kit.View.new<Msg>()
+            draw_hema(s, mut hv)
+            let (tree, actions) = hv.finish()
+            render_scene(tree, actions, mut tv)
+        },
+        { mut s, move msg => on_msg(mut s, move msg) },
+        { _, ev, _ =>
+            if tui.matches_chord(tui.chord('q', 0), ev) {
+                .Quit
+            } else {
+                .None
+            }
+        },
+    )
+}

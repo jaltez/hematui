@@ -1,0 +1,234 @@
+namespace hema.proto
+
+/// Semantic viewport classification for responsive cross-device rendering
+/// (desktop wide splits vs. tablet medium vs. 6-inch mobile drawers & bottom sheets).
+@derive(Copy, Eq, Hash, Show)
+pub enum ViewportClass {
+    Wide,
+    Medium,
+    Compact,
+}
+
+pub fn ViewportClass.to_u8(v: ViewportClass) -> u8 {
+    match v {
+        .Wide => 0
+        .Medium => 1
+        .Compact => 2
+    }
+}
+
+pub fn ViewportClass.from_u8(b: u8) -> Option<ViewportClass> {
+    match b {
+        0 => .Some(.Wide)
+        1 => .Some(.Medium)
+        2 => .Some(.Compact)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PointerKind {
+    Fine,
+    Coarse,
+}
+
+pub fn PointerKind.to_u8(p: PointerKind) -> u8 {
+    match p {
+        .Fine => 0
+        .Coarse => 1
+    }
+}
+
+pub fn PointerKind.from_u8(b: u8) -> Option<PointerKind> {
+    match b {
+        0 => .Some(.Fine)
+        1 => .Some(.Coarse)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ViewportProfile {
+    pub class: ViewportClass = .Wide,
+    pub pointer: PointerKind = .Fine,
+    pub cols: u16 = 120,
+    pub rows: u16 = 36,
+    pub px_w: u16 = 1280,
+    pub px_h: u16 = 800,
+    pub dpr_x100: u16 = 100,
+    pub reduced_motion: bool = false,
+}
+
+pub fn ViewportProfile.desktop(cols: u16, rows: u16, px_w: u16, px_h: u16) -> ViewportProfile {
+    let cls: ViewportClass = if px_w >= 900 && cols >= 90 { .Wide } else if px_w >= 600 && cols >= 60 { .Medium } else { .Compact }
+    ViewportProfile {
+        class: cls,
+        pointer: .Fine,
+        cols,
+        rows,
+        px_w,
+        px_h,
+        dpr_x100: 200,
+        reduced_motion: false,
+    }
+}
+
+pub fn ViewportProfile.mobile(cols: u16, rows: u16, px_w: u16, px_h: u16) -> ViewportProfile {
+    ViewportProfile {
+        class: .Compact,
+        pointer: .Coarse,
+        cols,
+        rows,
+        px_w,
+        px_h,
+        dpr_x100: 300,
+        reduced_motion: false,
+    }
+}
+
+/// Control-channel messages governing session resumption (Scene-Graph SSP),
+/// multi-client viewports, flow-control credits, and liveness.
+@derive(Copy, Eq, Hash, Show)
+pub enum ControlMsg {
+    Hello { protocol_version: u16, client_id: ClientId, viewport: ViewportProfile },
+    Resume { session_id: SessionId, client_id: ClientId, last_acked_gen: u64, viewport: ViewportProfile },
+    ResumeAck { session_id: SessionId, current_gen: u64, was_delta: bool },
+    AckGen { client_id: ClientId, gen: u64 },
+    ViewportChanged { client_id: ClientId, viewport: ViewportProfile },
+    WindowUpdate { channel: Channel, stream_id: u16, credits: u16 },
+    Ping { seq: u64 },
+    Pong { seq: u64 },
+    Shutdown { code: u16 },
+}
+
+priv fn write_viewport(mut w: std.bytes.Writer, vp: ViewportProfile) {
+    w.push_u8(vp.class.to_u8())
+    w.push_u8(vp.pointer.to_u8())
+    w.push_u16_le(vp.cols)
+    w.push_u16_le(vp.rows)
+    w.push_u16_le(vp.px_w)
+    w.push_u16_le(vp.px_h)
+    w.push_u16_le(vp.dpr_x100)
+    w.push_u8(if vp.reduced_motion { 1u8 } else { 0u8 })
+}
+
+priv fn read_viewport(mut r: std.bytes.Reader) -> ViewportProfile fails { WireError } {
+    let class = ViewportClass.from_u8(r.u8() ?? fail .Truncated) ?? fail .InvalidTag
+    let pointer = PointerKind.from_u8(r.u8() ?? fail .Truncated) ?? fail .InvalidTag
+    let cols = r.u16_le() ?? fail .Truncated
+    let rows = r.u16_le() ?? fail .Truncated
+    let px_w = r.u16_le() ?? fail .Truncated
+    let px_h = r.u16_le() ?? fail .Truncated
+    let dpr_x100 = r.u16_le() ?? fail .Truncated
+    let rm = r.u8() ?? fail .Truncated
+    ViewportProfile {
+        class,
+        pointer,
+        cols,
+        rows,
+        px_w,
+        px_h,
+        dpr_x100,
+        reduced_motion: rm != 0,
+    }
+}
+
+pub fn encode_control(msg: ControlMsg) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(40)
+    match msg {
+        .Hello { protocol_version, client_id, viewport } => {
+            w.push_u8(1)
+            w.push_u16_le(protocol_version)
+            w.push_u32_le(client_id.raw)
+            write_viewport(mut w, viewport)
+        }
+        .Resume { session_id, client_id, last_acked_gen, viewport } => {
+            w.push_u8(2)
+            w.push_u64_le(session_id.raw)
+            w.push_u32_le(client_id.raw)
+            w.push_u64_le(last_acked_gen)
+            write_viewport(mut w, viewport)
+        }
+        .ResumeAck { session_id, current_gen, was_delta } => {
+            w.push_u8(3)
+            w.push_u64_le(session_id.raw)
+            w.push_u64_le(current_gen)
+            w.push_u8(if was_delta { 1u8 } else { 0u8 })
+        }
+        .AckGen { client_id, gen } => {
+            w.push_u8(4)
+            w.push_u32_le(client_id.raw)
+            w.push_u64_le(gen)
+        }
+        .ViewportChanged { client_id, viewport } => {
+            w.push_u8(5)
+            w.push_u32_le(client_id.raw)
+            write_viewport(mut w, viewport)
+        }
+        .WindowUpdate { channel, stream_id, credits } => {
+            w.push_u8(6)
+            w.push_u8(channel.to_u8())
+            w.push_u16_le(stream_id)
+            w.push_u16_le(credits)
+        }
+        .Ping { seq } => {
+            w.push_u8(7)
+            w.push_u64_le(seq)
+        }
+        .Pong { seq } => {
+            w.push_u8(8)
+            w.push_u64_le(seq)
+        }
+        .Shutdown { code } => {
+            w.push_u8(9)
+            w.push_u16_le(code)
+        }
+    }
+    w.into_vec()
+}
+
+pub fn decode_control(src: [u8]) -> ControlMsg fails { WireError } {
+    let r = std.bytes.Reader.new(src)
+    let tag = r.u8() ?? fail .Truncated
+    match tag {
+        1 => {
+            let protocol_version = r.u16_le() ?? fail .Truncated
+            let client_id = ClientId.new(r.u32_le() ?? fail .Truncated)
+            let viewport = read_viewport(mut r)?
+            .Hello { protocol_version, client_id, viewport }
+        }
+        2 => {
+            let session_id = SessionId.new(r.u64_le() ?? fail .Truncated)
+            let client_id = ClientId.new(r.u32_le() ?? fail .Truncated)
+            let last_acked_gen = r.u64_le() ?? fail .Truncated
+            let viewport = read_viewport(mut r)?
+            .Resume { session_id, client_id, last_acked_gen, viewport }
+        }
+        3 => {
+            let session_id = SessionId.new(r.u64_le() ?? fail .Truncated)
+            let current_gen = r.u64_le() ?? fail .Truncated
+            let was_delta = (r.u8() ?? fail .Truncated) != 0
+            .ResumeAck { session_id, current_gen, was_delta }
+        }
+        4 => {
+            let client_id = ClientId.new(r.u32_le() ?? fail .Truncated)
+            let gen = r.u64_le() ?? fail .Truncated
+            .AckGen { client_id, gen }
+        }
+        5 => {
+            let client_id = ClientId.new(r.u32_le() ?? fail .Truncated)
+            let viewport = read_viewport(mut r)?
+            .ViewportChanged { client_id, viewport }
+        }
+        6 => {
+            let channel = Channel.from_u8(r.u8() ?? fail .Truncated) ?? fail .InvalidChannel
+            let stream_id = r.u16_le() ?? fail .Truncated
+            let credits = r.u16_le() ?? fail .Truncated
+            .WindowUpdate { channel, stream_id, credits }
+        }
+        7 => .Ping { seq: r.u64_le() ?? fail .Truncated }
+        8 => .Pong { seq: r.u64_le() ?? fail .Truncated }
+        9 => .Shutdown { code: r.u16_le() ?? fail .Truncated }
+        _ => fail .InvalidTag
+    }
+}

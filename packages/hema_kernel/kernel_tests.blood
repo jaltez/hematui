@@ -1,0 +1,77 @@
+namespace hema.kernel
+
+priv fn tree_set_eq(a: SceneTree, b: SceneTree) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for n in a.nodes {
+        match b.get_cloned(n.id) {
+            .Some(other) => if other != n { return false }
+            .None => return false
+        }
+    }
+    true
+}
+
+test "tree diff produces zero ops for identical trees and minimal ops for updates" {
+    let b1 = TreeBuilder.new()
+    let _ = b1.open_container("root", .Box, hema.proto.NodeProps { dir: .Col, gap: 1 })
+    let _ = b1.push_leaf("title", .Text, hema.proto.NodeProps { text: "Count: 0", bold: true })
+    b1.close_container()
+    let t1 = b1.finish()
+
+    let empty_patch = diff_trees(t1, t1, 1)
+    assert empty_patch.ops.len() == 0
+
+    let b2 = TreeBuilder.new()
+    let _ = b2.open_container("root", .Box, hema.proto.NodeProps { dir: .Col, gap: 1 })
+    let _ = b2.push_leaf("title", .Text, hema.proto.NodeProps { text: "Count: 1", bold: true })
+    let _ = b2.push_leaf("modal", .Layer, hema.proto.NodeProps { title: "Palette", z_index: 100, enter_motion: .Pop })
+    b2.close_container()
+    let t2 = b2.finish()
+
+    let patch = diff_trees(t1, t2, 2)
+    // 1 Update (title) + 1 Create (modal) + 1 Animate (modal enter_motion: Pop)
+    assert patch.ops.len() == 3
+
+    let applied = t1.clone()
+    apply_patch(mut applied, patch)
+    assert tree_set_eq(applied, t2)
+}
+
+test "property: apply_patch(a, diff_trees(a, b)) always matches b" {
+    verify.property(seed: 2026, trials: 100) { mut t =>
+        let keys: [str; 6] = ["k0", "k1", "k2", "k3", "k4", "k5"]
+        let b_a = TreeBuilder.new()
+        let b_b = TreeBuilder.new()
+
+        for i in 0..6u64 {
+            if t.pick(2) == 1 {
+                let v = t.pick(8)
+                let _ = b_a.push_leaf(keys[i], .Text, hema.proto.NodeProps { text: "v${v}", bold: t.pick(2) == 1 })
+            }
+            if t.pick(2) == 1 {
+                let v = t.pick(8)
+                let _ = b_b.push_leaf(keys[i], .Text, hema.proto.NodeProps { text: "v${v}", bold: t.pick(2) == 1 })
+            }
+        }
+
+        let ta = b_a.finish()
+        let tb = b_b.finish()
+        let patch = diff_trees(ta, tb, 1)
+        let res = ta.clone()
+        apply_patch(mut res, patch)
+        tree_set_eq(res, tb)
+    }
+}
+
+test "router respects overrides and handshake negotiation" {
+    let hs = hema.proto.HandshakeState.new()
+    let hs1 = hs.step(.StartProbe) ?? hs
+    let hs_hema = hs1.step(.RecvHemaAck) ?? hs1
+    assert select_tier(.Auto, hs_hema) == .HemaProto
+    assert select_tier(.ForceSubcellTui, hs_hema) == .SubcellTui
+
+    let hs_kitty = (hs1.step(.RecvKittyCap) ?? hs1).step(.RecvDa1) ?? hs1
+    assert select_tier(.Auto, hs_kitty) == .Kitty
+}

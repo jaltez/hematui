@@ -1,0 +1,248 @@
+namespace hema.host
+
+struct HostAppState {
+    session: hema.host.core.HostSession,
+    pending_clicks: Vec<hema.proto.ActionId>,
+}
+
+priv fn draw_host_app(s: HostAppState, mut v: ui.View<HostMsg>) {
+    render_session(s.session, mut v)
+}
+
+priv fn on_host_msg(mut s: HostAppState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) {
+    match move msg {
+        .Click(aid) => s.pending_clicks.push(aid)
+        .SendPtyPreset { .. } => {}
+        .ToggleDrawer => s.session.toggle_drawer()
+        .Poll => {
+            let _ = s.session.tick(1.0 / 60.0)
+        }
+        .Quit => cmds.quit()
+    }
+}
+
+/// Headless verification entry: renders a HemaProto wire-synced scene into a
+/// headless `pkg/ui` GPU scene graph without requiring a display server.
+pub fn run_headless_probe(session: hema.host.core.HostSession) -> bool {
+    let w_pt = session.viewport.px_w.to_f32()
+    let h_pt = session.viewport.px_h.to_f32()
+    let win = ui.Window.headless(ui.tokens.Theme.Dark)
+    let scene = ui.Scene.open<HostMsg>(256u64, if w_pt > 0.0 { w_pt } else { 960.0 }, if h_pt > 0.0 { h_pt } else { 600.0 })
+    let text = ui.OutlineText {}
+    let st = HostAppState {
+        session: session.clone(),
+        pending_clicks: Vec.new<hema.proto.ActionId>(),
+    }
+    let _kind = scene.step_with(st, mut win, text, draw_host_app)
+    win.has_pending_offscreen()
+}
+
+priv fn pty_contains(session: hema.host.core.HostSession, stream_id: u16, needle: str) -> bool {
+    let lines = session.pty_lines(stream_id, 16)
+    for ln in lines {
+        if ln.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Drives an already-spawned HemaProto child process (local binary or `ssh -T`)
+/// through Gen 1 sync, live bidirectional interactive `Channel.Pty` shell command
+/// execution, `ClickAction` deltas, `Control.Resume` mobile catch-up, headless
+/// Wide + Compact GPU renders, and clean shutdown.
+priv fn drive_child_probe(
+    move child: std.sys.IoChild,
+    label: str,
+) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let stream = hema.transport.FrameStream.new()
+    let session = hema.host.core.HostSession.new()
+    let saw_pty_echo = false
+
+    let probe_ok: Option<bool> = try {
+        // 1. Receive initial Gen 1 scene
+        let got_gen1 = false
+        let tries: u64 = 0
+        while !got_gen1 && tries < 40 {
+            let frames = hema.transport.pump_frames_from_child(mut child, mut stream, 35_000_000)?
+            for f in move frames {
+                session.apply_frame(f)?
+                if session.gen >= 1 {
+                    got_gen1 = true
+                }
+            }
+            tries += 1
+        }
+        if !got_gen1 || !run_headless_probe(session) {
+            false
+        } else {
+            // 2. Send interactive shell command over Channel.Pty to the remote live PTY
+            hema.transport.send_frame_to_child(mut child, hema.proto.Frame {
+                channel: .Pty,
+                flags: 0,
+                stream_id: 1,
+                payload: std.bytes.of_str("printf '\\033[32mHEMA_LIVE_PTY_ECHO_42\\033[0m\\r\\n'\n"),
+            }, false)?
+
+            // 3. Send two real InputEvent clicks over Channel.Input (Increment + TogglePalette)
+            hema.transport.send_frame_to_child(mut child, hema.proto.Frame {
+                channel: .Input,
+                flags: 0,
+                stream_id: 0,
+                payload: hema.proto.encode_input(.ClickAction(hema.proto.ActionId.new(0))),
+            }, false)?
+            hema.transport.send_frame_to_child(mut child, hema.proto.Frame {
+                channel: .Input,
+                flags: 0,
+                stream_id: 0,
+                payload: hema.proto.encode_input(.ClickAction(hema.proto.ActionId.new(1))),
+            }, false)?
+
+            let got_gen3 = false
+            let t2: u64 = 0
+            while (!got_gen3 || !saw_pty_echo) && t2 < 60 {
+                let frames = hema.transport.pump_frames_from_child(mut child, mut stream, 40_000_000)?
+                for f in move frames {
+                    session.apply_frame(f)?
+                    if session.gen >= 3 {
+                        got_gen3 = true
+                    }
+                    if pty_contains(session, 1, "HEMA_LIVE_PTY_ECHO_42") {
+                        saw_pty_echo = true
+                    }
+                }
+                t2 += 1
+            }
+
+            // 4. Send Control.Resume for a mobile client reconnecting from gen 1 -> 3
+            hema.transport.send_frame_to_child(mut child, hema.proto.Frame {
+                channel: .Control,
+                flags: 0,
+                stream_id: 0,
+                payload: hema.proto.encode_control(.Resume {
+                    session_id: hema.proto.SessionId.new(1),
+                    client_id: hema.proto.ClientId.new(2),
+                    last_acked_gen: 1,
+                    viewport: hema.proto.ViewportProfile.mobile(44, 24, 390, 844),
+                }),
+            }, false)?
+
+            let got_resume = false
+            let t3: u64 = 0
+            while !got_resume && t3 < 40 {
+                let frames = hema.transport.pump_frames_from_child(mut child, mut stream, 40_000_000)?
+                for f in move frames {
+                    if f.channel == .Control {
+                        let c = hema.proto.decode_control(f.payload)?
+                        if c is .ResumeAck { was_delta: true, .. } {
+                            got_resume = true
+                        }
+                    } else {
+                        session.apply_frame(f)?
+                    }
+                }
+                t3 += 1
+            }
+
+            // 5. Tick springs and render Wide desktop + Compact mobile GPU scenes with live colored VT rows
+            let _ = session.tick(1.0 / 60.0)
+            let wide_ok = run_headless_probe(session)
+            session.viewport = hema.proto.ViewportProfile.mobile(44, 24, 390, 844)
+            let mobile_ok = run_headless_probe(session)
+
+            hema.transport.send_frame_to_child(mut child, hema.proto.Frame {
+                channel: .Input,
+                flags: 0,
+                stream_id: 0,
+                payload: hema.proto.encode_input(.Close),
+            }, false)?
+            child.close_stdin()
+
+            got_gen3 && saw_pty_echo && got_resume && wide_ok && mobile_ok
+        }
+    }
+
+    let exit = child.close_exit()?
+    let exited_zero = exit is .Code { code: 0u8 }
+    let ok = probe_ok == .Some(true) && exited_zero
+    std.sys.Stdio.write_out("hema-host ${label}: ok=${ok} gen=${session.gen} nodes=${session.tree.len()} live_pty_echo=${saw_pty_echo} exited_zero=${exited_zero}\n")?
+    ok
+}
+
+pub fn run_live_exec_probe(program: str, move args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let child = hema.transport.spawn_local(program, move args)?
+    drive_child_probe(move child, "live E2E exec + interactive PTY probe")?
+}
+
+pub fn run_ssh_probe(target: hema.transport.SshTarget) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let child = hema.transport.spawn_ssh(target)?
+    drive_child_probe(move child, "SSH connect probe")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        match parse_host_args(args) {
+            .HeadlessProbe => {
+                let session = hema.host.core.HostSession.new()
+                let b = hema.kernel.TreeBuilder.new()
+                let _ = b.open_container("root", .Box, hema.proto.NodeProps { title: "HemaTUI GPU Host", border: true, pad: 1 })
+                let _ = b.push_leaf("info", .Text, hema.proto.NodeProps { text: "Native pkg/ui compositor active" })
+                let _ = b.push_leaf("chart", .Canvas, hema.proto.NodeProps { title: "Latency", badge: "ms", series: [12u16, 20u16, 35u16, 18u16] })
+                let _ = b.push_leaf("pty", .PtyPane, hema.proto.NodeProps { title: "Shell", pty_stream_id: 1, border: true })
+                b.close_container()
+                let tree = b.finish()
+                let patch = hema.kernel.diff_trees(hema.kernel.SceneTree.new(), tree, 1)
+                hema.kernel.apply_patch(mut session.tree, patch)
+                session.feed_pty(1, std.bytes.of_str("\x1b[32mready>\x1b[0m \x1b[36mhematui\x1b[0m"))
+                let wide_ok = run_headless_probe(session)
+                session.viewport = hema.proto.ViewportProfile.mobile(44, 24, 390, 844)
+                let compact_ok = run_headless_probe(session)
+                let ok = wide_ok && compact_ok
+                std.sys.Stdio.write_out("hema-host headless GPU scene probe: wide=${wide_ok} compact=${compact_ok}\n")?
+                if ok { 0u8 } else { 1u8 }
+            }
+            .ExecProbe { program, args: child_args } => {
+                let ok = run_live_exec_probe(program, move child_args)?
+                if ok { 0u8 } else { 1u8 }
+            }
+            .ExecWindow { program, args: child_args } => {
+                let child = hema.transport.spawn_local(program, move child_args)?
+                provide { ui.WindowHost } {
+                    run_live_window_with_child(move child, "HemaTUI — ${program}")
+                }
+            }
+            .ConnectSsh { target, probe_only } => {
+                if probe_only {
+                    let ok = run_ssh_probe(target)?
+                    if ok { 0u8 } else { 1u8 }
+                } else {
+                    let dest = target.destination.clone()
+                    let child = hema.transport.spawn_ssh(target)?
+                    provide { ui.WindowHost } {
+                        run_live_window_with_child(move child, "HemaTUI SSH — ${dest}")
+                    }
+                }
+            }
+            .OpenWindow => {
+                let session = hema.host.core.HostSession.new()
+                let b = hema.kernel.TreeBuilder.new()
+                let _ = b.open_container("root", .Box, hema.proto.NodeProps { title: "HemaTUI Host v0.1", border: true, pad: 1, gap: 1 })
+                let _ = b.push_leaf("sub", .Text, hema.proto.NodeProps { text: "Usage: hema_host --exec <app> --proto | connect <user@host> -- <app> | --headless" })
+                let _ = b.push_leaf("quit", .Button, hema.proto.NodeProps { text: "Quit", action_id: .Some(hema.proto.ActionId.new(0)) })
+                b.close_container()
+                let tree = b.finish()
+                let patch = hema.kernel.diff_trees(hema.kernel.SceneTree.new(), tree, 1)
+                hema.kernel.apply_patch(mut session.tree, patch)
+
+                let state = HostAppState {
+                    session,
+                    pending_clicks: Vec.new<hema.proto.ActionId>(),
+                }
+                provide { ui.WindowHost } {
+                    ui.app.run("HemaTUI Host", 960.0, 600.0, move state, draw_host_app, on_host_msg)
+                }
+            }
+        }
+    }
+}

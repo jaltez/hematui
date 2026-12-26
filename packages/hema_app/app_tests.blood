@@ -1,0 +1,92 @@
+namespace hema.app
+
+@derive(Copy, Eq, Show)
+enum CounterMsg {
+    Add,
+    Quit,
+}
+
+@derive(Copy, Eq, Show)
+struct CounterState {
+    value: u64 = 0,
+}
+
+priv fn draw_counter(s: CounterState, mut v: hema.kit.View<CounterMsg>) {
+    v.panel("card", "Mini Counter") { mut v =>
+        v.text("val", "Value: ${s.value}", .{ bold: true })
+        v.button("add", "+1", .Add, true)
+    }
+}
+
+priv fn update_counter(mut s: CounterState, move msg: CounterMsg) -> AppAction {
+    match move msg {
+        .Add => {
+            s.value += 1
+            .Redraw
+        }
+        .Quit => .Quit
+    }
+}
+
+test "generic AppServer drives a 20-line HemaTUI app with LZ4 deltas, Ping/Pong, and Control.Resume" {
+    let srv = AppServer.new<CounterState, CounterMsg>(CounterState {})
+    let host = hema.host.core.HostSession.new()
+
+    let f1 = srv.emit_delta(draw_counter)?
+    let _ = host.apply_wire_frame(f1)?
+    assert host.gen == 1
+
+    let click = hema.proto.Frame {
+        channel: .Input,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_input(.ClickAction(hema.proto.ActionId.new(0))),
+    }
+    let out = srv.handle_frame(click, draw_counter, update_counter)?
+    assert out.len() == 1
+    let _ = host.apply_wire_frame(out[0])?
+    assert srv.state.value == 1
+    assert host.gen == 2
+
+    let ping = hema.proto.Frame {
+        channel: .Control,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_control(.Ping { seq: 55 }),
+    }
+    let pong_out = srv.handle_frame(ping, draw_counter, update_counter)?
+    assert pong_out.len() == 1
+    let (pong_frame, _) = hema.proto.decode_frame(pong_out[0])?
+    assert hema.proto.decode_control(pong_frame.payload)? == .Pong { seq: 55 }
+}
+
+test "resolve_launch_mode handles zero-flag auto-negotiation, non-TTY pipes, and HEMA_MODE overrides" {
+    // Non-TTY pipe (e.g. spawned via ssh -T or hema-host --exec) -> immediate Proto
+    let (m_pipe, hs_pipe) = resolve_launch_mode([], .None, false, .None)
+    assert m_pipe == .Proto
+    assert hs_pipe.phase == .HemaActive
+
+    // Interactive TTY with HEMA APC ack -> upgrades to Proto
+    let (m_hema, hs_hema) = resolve_launch_mode([], .None, true, .Some(.RecvHemaAck))
+    assert m_hema == .Proto
+    assert hs_hema.tier == .HemaProto
+
+    // Interactive TTY replying with Kitty + DA1 -> classic fallback with Kitty tier
+    let (m_kitty, hs_kitty) = resolve_launch_mode([], .None, true, .Some(.RecvKittyCap))
+    assert m_kitty == .ClassicInteractive
+    assert hs_kitty.tier == .Kitty
+
+    // Interactive TTY timing out -> classic fallback with SubcellTui tier (zero binary leakage)
+    let (m_timeout, hs_timeout) = resolve_launch_mode([], .None, true, .Some(.Timeout))
+    assert m_timeout == .ClassicInteractive
+    assert !hs_timeout.binary_emitted
+    assert hs_timeout.tier == .SubcellTui
+
+    // Explicit HEMA_MODE=fallback overrides non-TTY pipe
+    let (m_env, _) = resolve_launch_mode([], .Some("fallback"), false, .None)
+    assert m_env == .ClassicInteractive
+
+    // Explicit CLI --proto overrides env
+    let (m_cli, _) = resolve_launch_mode(["--proto"], .Some("fallback"), true, .Some(.RecvDa1))
+    assert m_cli == .Proto
+}

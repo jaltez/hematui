@@ -1,0 +1,10 @@
+{
+  "name": "HemaTUI — Terminal 2.0",
+  "short_name": "HemaTUI",
+  "description": "Blood-native Terminal 2.0 WebAssembly client with resumable SSH scene-graph sync and responsive mobile touch layouts.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0b0e14",
+  "theme_color": "#0b0e14",
+  "orientation": "any"
+}

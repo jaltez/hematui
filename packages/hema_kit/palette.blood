@@ -1,0 +1,87 @@
+namespace hema.kit
+
+/// One searchable command entry displayed inside a fuzzy Command Palette.
+@derive(Eq, Show)
+pub struct CommandEntry<Msg> {
+    pub label: str,
+    pub shortcut: str,
+    pub msg: Msg,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ScoredIdx {
+    idx: u64,
+    score: i64,
+}
+
+/// Filters and ranks command entries by fuzzy relevance using Blood's `pkg/fuzzy`
+/// (`CaseMode.Smart`), returning all entries in original order when `query` is empty.
+pub fn filter_commands<Msg: std.Clone>(entries: [CommandEntry<Msg>], query: str) -> Vec<CommandEntry<Msg>> {
+    if query.trim().is_empty() {
+        let all = Vec.with_capacity<CommandEntry<Msg>>(entries.len())
+        for e in entries {
+            all.push(e.clone())
+        }
+        return all
+    }
+
+    let needle = std.bytes.of_str(query.trim())
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let hits = Vec.new<ScoredIdx>()
+
+    for i in 0..entries.len() {
+        let hay = std.bytes.of_str(entries[i].label)
+        match matcher.score_only(needle, hay) {
+            .Some(score) => hits.push(ScoredIdx { idx: i, score })
+            .None => {}
+        }
+    }
+
+    // Sort descending by fuzzy score (insertion sort keeps O(N) on small palettes and preserves tie order)
+    for i in 1..hits.len() {
+        let cur = hits[i]
+        let j = i
+        while j > 0 && hits[j - 1].score < cur.score {
+            hits[j] = hits[j - 1]
+            j -= 1
+        }
+        hits[j] = cur
+    }
+
+    let out = Vec.with_capacity<CommandEntry<Msg>>(hits.len())
+    for h in hits {
+        out.push(entries[h.idx].clone())
+    }
+    out
+}
+
+/// Renders a spring-animated (`MotionPreset.Pop`) fuzzy-filtered Command Palette modal.
+pub fn View.command_palette<Msg: std.Clone>(
+    mut v: View<Msg>,
+    key: str,
+    title: str,
+    query: str,
+    entries: [CommandEntry<Msg>],
+    move on_dismiss: Msg,
+) {
+    let matched = filter_commands(entries, query)
+    v.layer(key, title, 100, .Pop) { mut v =>
+        v.input("${key}_q", "Filter", query)
+        if matched.is_empty() {
+            v.text("${key}_none", "No matching commands", .{ dim: true })
+        } else {
+            let limit = if matched.len() > 8 { 8u64 } else { matched.len() }
+            for i in 0..limit {
+                let item = matched[i]
+                let btn_lbl = if item.shortcut.is_empty() {
+                    item.label.clone()
+                } else {
+                    "${item.label}  [${item.shortcut}]"
+                }
+                let msg = item.msg.clone()
+                v.button("${key}_cmd_${i}", btn_lbl, move msg, i == 0)
+            }
+        }
+        v.button("${key}_close", "Dismiss", move on_dismiss)
+    }
+}

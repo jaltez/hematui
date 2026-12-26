@@ -1,0 +1,61 @@
+namespace hema.transport
+
+/// Streaming binary frame accumulator for fragmented SSH / pipe / socket reads.
+/// Reuses one internal buffer, validates header bounds early, and yields decoded
+/// `hema.proto.Frame` messages in order.
+pub struct FrameStream {
+    buf: std.bytes.Bytes,
+}
+
+pub fn FrameStream.new() -> FrameStream {
+    FrameStream {
+        buf: std.bytes.Bytes.with_capacity(4096),
+    }
+}
+
+pub fn FrameStream.buffered_len(s: FrameStream) -> u64 {
+    s.buf.len()
+}
+
+pub fn FrameStream.clear(mut s: FrameStream) {
+    s.buf.clear()
+}
+
+pub fn FrameStream.push_bytes(mut s: FrameStream, chunk: [u8]) {
+    if chunk.len() > 0 {
+        s.buf.push_bytes(chunk)
+    }
+}
+
+/// Attempts to decode the next complete frame from the stream buffer.
+/// Returns `.None` when more bytes are needed; fails `WireError` immediately on
+/// invalid channel, oversized header, or corrupted LZ4 payload.
+pub fn FrameStream.next_frame(mut s: FrameStream) -> Option<hema.proto.Frame> fails { hema.proto.WireError } {
+    if s.buf.len() < hema.proto.FRAME_HEADER_BYTES {
+        return .None
+    }
+
+    // Peek the 8-byte header first so partial payloads return `.None` instead of failing Truncated.
+    let view = s.buf.view_of()
+    let r = std.bytes.Reader.new(view)
+    let ch_byte = r.u8() ?? fail .Truncated
+    let _flags = r.u8() ?? fail .Truncated
+    let _stream_id = r.u16_le() ?? fail .Truncated
+    let payload_len = r.u32_le() ?? fail .Truncated
+
+    if hema.proto.Channel.from_u8(ch_byte).is_none() {
+        fail .InvalidChannel
+    }
+    if payload_len > hema.proto.MAX_FRAME_WIRE_BYTES {
+        fail .FrameTooLarge
+    }
+
+    let total_needed = hema.proto.FRAME_HEADER_BYTES + payload_len.to_u64()
+    if s.buf.len() < total_needed {
+        return .None
+    }
+
+    let (frame, consumed) = hema.proto.decode_frame(view)?
+    s.buf.consume(consumed)
+    .Some(move frame)
+}

@@ -1,0 +1,120 @@
+namespace hema.proto
+
+pub const FRAME_HEADER_BYTES: u64 = 8
+
+/// Shared v1 static LZ4 external dictionary pre-seeded with recurring HemaTUI
+/// scene-graph tokens and technical UI strings to shrink tiny SSH deltas (< 1 KiB).
+pub const HEMA_LZ4_DICT: str = "HemaTUI Terminal 2.0 Controls Command Palette Remote Shell Status Inbox Approve Reject Dismiss Latency diff: @@ - packages/ blood run deploy staging canary ok| run| err| Spring-animated overlay pkg/motion POP.enter workspace main_pane controls inbox shell"
+
+@derive(Eq, Show)
+pub struct Frame {
+    pub channel: Channel,
+    pub flags: u8,
+    pub stream_id: u16,
+    pub payload: Vec<u8>,
+}
+
+priv fn lz4_try_block(src: [u8]) -> Vec<u8> {
+    try { lz4.compress_block(src)? } catch {
+        lz4.Error.Truncated | lz4.Error.Corrupt | lz4.Error.OutputTooLarge | lz4.Error.BadMagic | lz4.Error.UnsupportedVersion | lz4.Error.UnsupportedFeature | lz4.Error.HeaderChecksumMismatch | lz4.Error.ChecksumMismatch => Vec.new<u8>()
+    }
+}
+
+priv fn lz4_try_block_dict(src: [u8], dict: [u8]) -> Vec<u8> {
+    try { lz4.compress_block_with_dict(src, dict)? } catch {
+        lz4.Error.Truncated | lz4.Error.Corrupt | lz4.Error.OutputTooLarge | lz4.Error.BadMagic | lz4.Error.UnsupportedVersion | lz4.Error.UnsupportedFeature | lz4.Error.HeaderChecksumMismatch | lz4.Error.ChecksumMismatch => Vec.new<u8>()
+    }
+}
+
+pub fn encode_frame(frame: Frame, try_compress: bool) -> Vec<u8> fails { WireError } {
+    if frame.payload.len() > MAX_DECOMPRESSED_BYTES {
+        fail .FrameTooLarge
+    }
+
+    let mask_clean = 255u8 ^ (FLAG_COMPRESSED_LZ4 | FLAG_DICT_LZ4)
+    let flags = frame.flags & mask_clean
+    let wire_payload = frame.payload.clone()
+
+    if try_compress && frame.payload.len() >= 24 {
+        let plain_lz4 = lz4_try_block(frame.payload)
+        if plain_lz4.len() > 0 && plain_lz4.len() < wire_payload.len() {
+            flags = (frame.flags & mask_clean) | FLAG_COMPRESSED_LZ4
+            wire_payload = move plain_lz4
+        }
+
+        // Also test external-dictionary LZ4 (4-byte uncompressed len prefix + dict block)
+        let dict_bytes = std.bytes.of_str(HEMA_LZ4_DICT)
+        let dict_lz4 = lz4_try_block_dict(frame.payload, dict_bytes)
+        if dict_lz4.len() > 0 && (dict_lz4.len() + 4) < wire_payload.len() {
+            let dw = std.bytes.Writer.with_capacity(4 + dict_lz4.len())
+            dw.push_u32_le(frame.payload.len().to_u32())
+            dw.push_bytes(dict_lz4)
+            flags = (frame.flags & mask_clean) | FLAG_COMPRESSED_LZ4 | FLAG_DICT_LZ4
+            wire_payload = dw.into_vec()
+        }
+    }
+
+    if wire_payload.len() > MAX_FRAME_WIRE_BYTES.to_u64() {
+        fail .FrameTooLarge
+    }
+
+    let w = std.bytes.Writer.with_capacity(FRAME_HEADER_BYTES + wire_payload.len())
+    w.push_u8(frame.channel.to_u8())
+    w.push_u8(flags)
+    w.push_u16_le(frame.stream_id)
+    w.push_u32_le(wire_payload.len().to_u32())
+    w.push_bytes(wire_payload)
+    w.into_vec()
+}
+
+pub fn decode_frame(src: [u8]) -> (Frame, u64) fails { WireError } {
+    if src.len() < FRAME_HEADER_BYTES {
+        fail .Truncated
+    }
+    let r = std.bytes.Reader.new(src)
+    let ch_byte = r.u8() ?? fail .Truncated
+    let flags = r.u8() ?? fail .Truncated
+    let stream_id = r.u16_le() ?? fail .Truncated
+    let payload_len = r.u32_le() ?? fail .Truncated
+
+    let channel = Channel.from_u8(ch_byte) ?? fail .InvalidChannel
+    if payload_len > MAX_FRAME_WIRE_BYTES {
+        fail .FrameTooLarge
+    }
+
+    let raw_slice = r.take(payload_len.to_u64()) ?? fail .Truncated
+    let payload = if (flags & FLAG_COMPRESSED_LZ4) != 0 && (flags & FLAG_DICT_LZ4) != 0 {
+        let dr = std.bytes.Reader.new(raw_slice)
+        let expected_len = (dr.u32_le() ?? fail .Truncated).to_u64()
+        if expected_len > MAX_DECOMPRESSED_BYTES {
+            fail .DecompressLimit
+        }
+        let comp_slice = dr.take(dr.remaining()) ?? fail .Truncated
+        let dict_bytes = std.bytes.of_str(HEMA_LZ4_DICT)
+        let base = dict_bytes.len()
+        // Provide extra slack for LZ4 wildcopy safety past decoded end
+        let buf = std.bytes.Bytes.zeroed(base + expected_len + 64)
+        let dst = buf.slice_mut(0, buf.len())
+        for i in 0..base {
+            dst[i] = dict_bytes[i]
+        }
+        let written = try { lz4.decompress_block_slice_at(comp_slice, mut dst, base)? } catch {
+            lz4.Error.Truncated | lz4.Error.Corrupt | lz4.Error.OutputTooLarge | lz4.Error.BadMagic | lz4.Error.UnsupportedVersion | lz4.Error.UnsupportedFeature | lz4.Error.HeaderChecksumMismatch | lz4.Error.ChecksumMismatch => fail .CodecError
+        }
+        if written != expected_len {
+            fail .CodecError
+        }
+        let view_all = buf.view_of()
+        view_all[base..(base + written)].to_vec()
+    } else if (flags & FLAG_COMPRESSED_LZ4) != 0 {
+        try { lz4.decompress_block(raw_slice, MAX_DECOMPRESSED_BYTES)? } catch {
+            lz4.Error.Truncated | lz4.Error.Corrupt | lz4.Error.OutputTooLarge | lz4.Error.BadMagic | lz4.Error.UnsupportedVersion | lz4.Error.UnsupportedFeature | lz4.Error.HeaderChecksumMismatch | lz4.Error.ChecksumMismatch => fail .CodecError
+        }
+    } else {
+        raw_slice.to_vec()
+    }
+
+    let clean_flags = flags & (255u8 ^ (FLAG_COMPRESSED_LZ4 | FLAG_DICT_LZ4))
+    let consumed = FRAME_HEADER_BYTES + payload_len.to_u64()
+    (Frame { channel, flags: clean_flags, stream_id, payload }, consumed)
+}

@@ -1,0 +1,143 @@
+namespace hema.transport
+
+/// Target specification for launching a remote HemaTUI app over the OS `ssh` binary.
+/// Security invariant: NEVER uses Blood's unaudited crypto/TLS; delegates authentication,
+/// keys, agents, and `ProxyJump` strictly to OpenSSH over `stdin`/`stdout`.
+@derive(Eq, Show)
+pub struct SshTarget {
+    pub destination: str,
+    pub port: Option<u16> = .None,
+    pub proxy_jump: Option<str> = .None,
+    pub identity_file: Option<str> = .None,
+    pub remote_argv: Vec<str>,
+}
+
+/// POSIX single-quote escaping for safely joining remote argv tokens passed to `ssh`.
+pub fn shell_quote_posix(arg: str) -> str {
+    if arg.is_empty() {
+        return "''"
+    }
+    let out = std.bytes.Bytes.with_capacity(arg.len() + 2)
+    out.push_byte('\'')
+    let bytes = std.bytes.of_str(arg)
+    for b in bytes {
+        if b == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Builds an `ssh -T` command with clean argv (no local shell invocation).
+pub fn build_ssh_command(target: SshTarget) -> std.sys.Command {
+    let args = Vec.new<str>()
+    // Disable remote PTY allocation so stdin/stdout is a clean 8-bit binary pipe
+    args.push("-T")
+    // Disable interactive password hangs when batch/key auth is expected? Keep default
+    // so users can still use SSH agents / ProxyJump cleanly, while disabling escape chars.
+    args.push("-e")
+    args.push("none")
+
+    match target.port {
+        .Some(p) => {
+            args.push("-p")
+            args.push("${p}")
+        }
+        .None => {}
+    }
+    match target.proxy_jump {
+        .Some(jump) => {
+            if !jump.is_empty() {
+                args.push("-J")
+                args.push(jump.clone())
+            }
+        }
+        .None => {}
+    }
+    match target.identity_file {
+        .Some(id) => {
+            if !id.is_empty() {
+                args.push("-i")
+                args.push(id.clone())
+            }
+        }
+        .None => {}
+    }
+
+    args.push("--")
+    args.push(target.destination.clone())
+
+    if !target.remote_argv.is_empty() {
+        let quoted = Vec.with_capacity<str>(target.remote_argv.len())
+        for tok in target.remote_argv {
+            quoted.push(shell_quote_posix(tok))
+        }
+        args.push(std.text.join(quoted, " "))
+    }
+
+    let cmd = std.sys.command("ssh")
+    std.sys.Command { args, ..cmd }
+}
+
+/// Default full-duplex pipe options for child processes speaking HemaProto on stdio.
+pub fn pipe_spawn_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+}
+
+/// Spawns a local child program for full-duplex HemaProto framing over stdin/stdout.
+pub fn spawn_local(program: str, move args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let base = std.sys.command(program)
+    let cmd = std.sys.Command { args, ..base }
+    std.sys.spawn_io(cmd, pipe_spawn_options())?
+}
+
+/// Spawns the OS `ssh` binary connected to `target` over full-duplex pipes.
+pub fn spawn_ssh(target: SshTarget) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = build_ssh_command(target)
+    std.sys.spawn_io(cmd, pipe_spawn_options())?
+}
+
+/// Encodes and writes one HemaProto frame to a child process's stdin pipe.
+pub fn send_frame_to_child(
+    mut child: std.sys.IoChild,
+    frame: hema.proto.Frame,
+    compress: bool,
+) fails { std.sys.IoError, hema.proto.WireError } {
+    let wire = hema.proto.encode_frame(frame, compress)?
+    child.write_all(wire)?
+}
+
+/// Reads available bytes from a child's stdout within `timeout_ns` and extracts
+/// every complete decoded HemaProto frame from `stream`.
+pub fn pump_frames_from_child(
+    mut child: std.sys.IoChild,
+    mut stream: FrameStream,
+    timeout_ns: u64,
+) -> Vec<hema.proto.Frame> fails { std.sys.IoError, hema.proto.WireError } {
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    let n = try { child.read_stdout_within(mut tmp, timeout_ns)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => 0u64
+        _ => ?
+    }
+    if n > 0 {
+        stream.push_bytes(tmp.view_of())
+    }
+    let out = Vec.new<hema.proto.Frame>()
+    while true {
+        match stream.next_frame()? {
+            .Some(f) => out.push(move f)
+            .None => break
+        }
+    }
+    out
+}

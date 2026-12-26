@@ -1,0 +1,108 @@
+namespace hema.proto
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HandshakePhase {
+    RawTty,
+    Probing,
+    HemaActive,
+    FallbackActive,
+    Closed,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RenderTier {
+    Undecided,
+    HemaProto,
+    Kitty,
+    Sixel,
+    SubcellTui,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct HandshakeState {
+    pub phase: HandshakePhase = .RawTty,
+    pub tier: RenderTier = .Undecided,
+    pub saw_kitty: bool = false,
+    pub saw_sixel: bool = false,
+    pub binary_emitted: bool = false,
+    pub tty_raw: bool = false,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HandshakeEvent {
+    StartProbe,
+    RecvHemaAck,
+    RecvKittyCap,
+    RecvSixelCap,
+    RecvDa1,
+    Timeout,
+    SendBinaryFrame,
+    Close,
+}
+
+pub fn HandshakeState.new() -> HandshakeState {
+    HandshakeState {}
+}
+
+priv fn best_fallback_tier(s: HandshakeState) -> RenderTier {
+    if s.saw_kitty {
+        .Kitty
+    } else if s.saw_sixel {
+        .Sixel
+    } else {
+        .SubcellTui
+    }
+}
+
+pub fn HandshakeState.step(s: HandshakeState, ev: HandshakeEvent) -> Option<HandshakeState> {
+    match (s.phase, ev) {
+        (.RawTty, .StartProbe) => .Some(HandshakeState {
+            phase: .Probing,
+            tty_raw: true,
+            ..s
+        })
+        (.Probing, .RecvHemaAck) => .Some(HandshakeState {
+            phase: .HemaActive,
+            tier: .HemaProto,
+            ..s
+        })
+        (.Probing, .RecvKittyCap) => .Some(HandshakeState {
+            saw_kitty: true,
+            ..s
+        })
+        (.Probing, .RecvSixelCap) => .Some(HandshakeState {
+            saw_sixel: true,
+            ..s
+        })
+        (.Probing, .RecvDa1) => .Some(HandshakeState {
+            phase: .FallbackActive,
+            tier: best_fallback_tier(s),
+            ..s
+        })
+        (.Probing, .Timeout) => .Some(HandshakeState {
+            phase: .FallbackActive,
+            tier: best_fallback_tier(s),
+            ..s
+        })
+        (.HemaActive, .SendBinaryFrame) => .Some(HandshakeState {
+            binary_emitted: true,
+            ..s
+        })
+        (.Probing, .Close) => .Some(HandshakeState {
+            phase: .Closed,
+            tty_raw: false,
+            ..s
+        })
+        (.HemaActive, .Close) => .Some(HandshakeState {
+            phase: .Closed,
+            tty_raw: false,
+            ..s
+        })
+        (.FallbackActive, .Close) => .Some(HandshakeState {
+            phase: .Closed,
+            tty_raw: false,
+            ..s
+        })
+        _ => .None
+    }
+}

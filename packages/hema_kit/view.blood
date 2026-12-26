@@ -1,0 +1,243 @@
+namespace hema.kit
+
+@derive(Copy, Eq, Show)
+pub struct BoxOpts {
+    pub gap: u8 = 0,
+    pub pad: u8 = 0,
+    pub border: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TextOpts {
+    pub bold: bool = false,
+    pub dim: bool = false,
+}
+
+/// Elm-style declarative view builder for HemaTUI applications.
+/// One `draw(state, mut v)` produces a retained semantic `SceneTree` that adapts
+/// automatically across desktop GPU (`hema-host`), mobile PWA (`hema-host-web`),
+/// and classic terminals (`hema-fallback`).
+pub struct View<Msg> {
+    pub builder: hema.kernel.TreeBuilder,
+    pub actions: Vec<Msg>,
+}
+
+pub fn View.new<Msg>() -> View<Msg> {
+    View<Msg> {
+        builder: hema.kernel.TreeBuilder.new(),
+        actions: Vec.new<Msg>(),
+    }
+}
+
+pub fn View.finish<Msg>(move v: View<Msg>) -> (hema.kernel.SceneTree, Vec<Msg>) {
+    (v.builder.finish(), v.actions)
+}
+
+@inline
+pub fn View.col<Msg>(mut v: View<Msg>, key: str, opts: BoxOpts = BoxOpts {}, body: (mut View<Msg>) -> ()) {
+    let _ = v.builder.open_container(
+        key,
+        .Box,
+        hema.proto.NodeProps { dir: .Col, gap: opts.gap, pad: opts.pad, border: opts.border },
+    )
+    defer v.builder.close_container()
+    body(mut v)
+}
+
+@inline
+pub fn View.row<Msg>(mut v: View<Msg>, key: str, opts: BoxOpts = BoxOpts {}, body: (mut View<Msg>) -> ()) {
+    let _ = v.builder.open_container(
+        key,
+        .Box,
+        hema.proto.NodeProps { dir: .Row, gap: opts.gap, pad: opts.pad, border: opts.border },
+    )
+    defer v.builder.close_container()
+    body(mut v)
+}
+
+@inline
+pub fn View.panel<Msg>(mut v: View<Msg>, key: str, title: str, opts: BoxOpts = BoxOpts { pad: 1, border: true }, body: (mut View<Msg>) -> ()) {
+    let _ = v.builder.open_container(
+        key,
+        .Box,
+        hema.proto.NodeProps { title: title.clone(), dir: .Col, gap: opts.gap, pad: opts.pad, border: opts.border },
+    )
+    defer v.builder.close_container()
+    body(mut v)
+}
+
+/// Semantic split container: side-by-side panes on `Wide` desktops,
+/// responsive drawer/stacked view on `Compact` mobile screens.
+@inline
+pub fn View.split_h<Msg>(mut v: View<Msg>, key: str, ratio_bp: u16 = 3500, body: (mut View<Msg>) -> ()) {
+    let _ = v.builder.open_container(
+        key,
+        .Split,
+        hema.proto.NodeProps { dir: .Row, gap: 1, split_ratio_bp: ratio_bp },
+    )
+    defer v.builder.close_container()
+    body(mut v)
+}
+
+/// Semantic z-layered surface: centered dialog on desktop, bottom sheet on mobile.
+@inline
+pub fn View.layer<Msg>(
+    mut v: View<Msg>,
+    key: str,
+    title: str,
+    z_index: u16 = 100,
+    enter: hema.proto.MotionPreset = .Pop,
+    body: (mut View<Msg>) -> (),
+) {
+    let _ = v.builder.open_container(
+        key,
+        .Layer,
+        hema.proto.NodeProps {
+            title: title.clone(),
+            dir: .Col,
+            gap: 1,
+            pad: 1,
+            border: true,
+            z_index,
+            enter_motion: enter,
+        },
+    )
+    defer v.builder.close_container()
+    body(mut v)
+}
+
+@inline
+pub fn View.vlist<Msg>(mut v: View<Msg>, key: str, gap: u8 = 0, body: (mut View<Msg>) -> ()) {
+    let _ = v.builder.open_container(
+        key,
+        .VList,
+        hema.proto.NodeProps { dir: .Col, gap },
+    )
+    defer v.builder.close_container()
+    body(mut v)
+}
+
+pub fn View.text<Msg>(mut v: View<Msg>, key: str, content: str, opts: TextOpts = TextOpts {}) {
+    let _ = v.builder.push_leaf(
+        key,
+        .Text,
+        hema.proto.NodeProps {
+            text: content.clone(),
+            bold: opts.bold,
+            dim: opts.dim,
+        },
+    )
+}
+
+pub fn View.button<Msg>(mut v: View<Msg>, key: str, label: str, move on_press: Msg, selected: bool = false) {
+    let action_idx = v.actions.len().to_u32()
+    v.actions.push(move on_press)
+    let _ = v.builder.push_leaf(
+        key,
+        .Button,
+        hema.proto.NodeProps {
+            text: label.clone(),
+            action_id: .Some(hema.proto.ActionId.new(action_idx)),
+            selected,
+        },
+    )
+}
+
+pub fn View.input<Msg>(mut v: View<Msg>, key: str, label: str, value: str) {
+    let _ = v.builder.push_leaf(
+        key,
+        .Input,
+        hema.proto.NodeProps {
+            title: label.clone(),
+            text: value.clone(),
+            border: true,
+        },
+    )
+}
+
+/// Vector sparkline/chart canvas rendered natively on GPU in `hema-host` / `hema-host-web`
+/// and as Unicode block bars (`▁▂▃▄▅▆▇█`) in classic terminal fallback.
+pub fn View.sparkline<Msg>(mut v: View<Msg>, key: str, title: str, move series: Vec<u16>, unit: str = "") {
+    let _ = v.builder.push_leaf(
+        key,
+        .Canvas,
+        hema.proto.NodeProps {
+            title: title.clone(),
+            badge: unit.clone(),
+            border: true,
+            series,
+        },
+    )
+}
+
+/// Structured diff surface (replaces brittle terminal scraping for coding agents & git tools).
+pub fn View.diff_view<Msg>(mut v: View<Msg>, key: str, file_path: str, move lines: Vec<str>) {
+    let _ = v.builder.push_leaf(
+        key,
+        .DiffView,
+        hema.proto.NodeProps {
+            title: file_path.clone(),
+            border: true,
+            lines,
+        },
+    )
+}
+
+@derive(Eq, Show)
+pub struct ApprovalCardSpec {
+    pub title: str,
+    pub command: str,
+    pub risk_badge: str = "MED",
+}
+
+/// Structured action approval card with Approve & Reject actions (replaces tool-specific hooks).
+pub fn View.approval_card<Msg>(
+    mut v: View<Msg>,
+    key: str,
+    spec: ApprovalCardSpec,
+    move on_approve: Msg,
+    move on_reject: Msg,
+) {
+    let approve_idx = v.actions.len().to_u32()
+    v.actions.push(move on_approve)
+    let reject_idx = v.actions.len().to_u32()
+    v.actions.push(move on_reject)
+    let _ = v.builder.push_leaf(
+        key,
+        .ApprovalCard,
+        hema.proto.NodeProps {
+            title: spec.title.clone(),
+            text: spec.command.clone(),
+            badge: spec.risk_badge.clone(),
+            border: true,
+            action_id: .Some(hema.proto.ActionId.new(approve_idx)),
+            secondary_action_id: .Some(hema.proto.ActionId.new(reject_idx)),
+            enter_motion: .Snap,
+        },
+    )
+}
+
+/// Structured status inbox for background jobs & autonomous agents (replaces ad-hoc OSC 7501).
+pub fn View.status_inbox<Msg>(mut v: View<Msg>, key: str, title: str, move items: Vec<str>) {
+    let _ = v.builder.push_leaf(
+        key,
+        .StatusInbox,
+        hema.proto.NodeProps {
+            title: title.clone(),
+            border: true,
+            lines: items,
+        },
+    )
+}
+
+pub fn View.pty_pane<Msg>(mut v: View<Msg>, key: str, title: str, stream_id: u16) {
+    let _ = v.builder.push_leaf(
+        key,
+        .PtyPane,
+        hema.proto.NodeProps {
+            title: title.clone(),
+            border: true,
+            pty_stream_id: stream_id,
+        },
+    )
+}

@@ -1,0 +1,93 @@
+namespace hema.proto
+
+pub const MAX_INPUT_TEXT_BYTES: u64 = 4096
+
+/// Semantic client-to-app input events carried on `Channel.Input`.
+@derive(Eq, Hash, Show)
+pub enum InputEvent {
+    ClickAction(ActionId),
+    Key { code: u32, mods: u8 },
+    Resize { cols: u16, rows: u16, px_w: u16, px_h: u16 },
+    SplitDragged { id: NodeId, ratio_bp: u16 },
+    Close,
+    TextChanged { id: NodeId, text: str },
+}
+
+pub fn encode_input(ev: InputEvent) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(24)
+    match ev {
+        .ClickAction(aid) => {
+            w.push_u8(1)
+            w.push_u32_le(aid.raw)
+        }
+        .Key { code, mods } => {
+            w.push_u8(2)
+            w.push_u32_le(code)
+            w.push_u8(mods)
+        }
+        .Resize { cols, rows, px_w, px_h } => {
+            w.push_u8(3)
+            w.push_u16_le(cols)
+            w.push_u16_le(rows)
+            w.push_u16_le(px_w)
+            w.push_u16_le(px_h)
+        }
+        .SplitDragged { id, ratio_bp } => {
+            w.push_u8(4)
+            w.push_u64_le(id.raw)
+            w.push_u16_le(ratio_bp)
+        }
+        .Close => {
+            w.push_u8(5)
+        }
+        .TextChanged { id, text } => {
+            w.push_u8(6)
+            w.push_u64_le(id.raw)
+            let raw = std.bytes.of_str(text)
+            let capped = if raw.len() > MAX_INPUT_TEXT_BYTES { MAX_INPUT_TEXT_BYTES } else { raw.len() }
+            w.push_u16_le(capped.to_u16())
+            w.push_bytes(raw[0..capped])
+        }
+    }
+    w.into_vec()
+}
+
+pub fn decode_input(src: [u8]) -> InputEvent fails { WireError } {
+    let r = std.bytes.Reader.new(src)
+    let tag = r.u8() ?? fail .Truncated
+    match tag {
+        1 => {
+            let aid = ActionId.new(r.u32_le() ?? fail .Truncated)
+            .ClickAction(aid)
+        }
+        2 => {
+            let code = r.u32_le() ?? fail .Truncated
+            let mods = r.u8() ?? fail .Truncated
+            .Key { code, mods }
+        }
+        3 => {
+            let cols = r.u16_le() ?? fail .Truncated
+            let rows = r.u16_le() ?? fail .Truncated
+            let px_w = r.u16_le() ?? fail .Truncated
+            let px_h = r.u16_le() ?? fail .Truncated
+            .Resize { cols, rows, px_w, px_h }
+        }
+        4 => {
+            let id = NodeId.new(r.u64_le() ?? fail .Truncated)
+            let ratio_bp = r.u16_le() ?? fail .Truncated
+            .SplitDragged { id, ratio_bp }
+        }
+        5 => .Close
+        6 => {
+            let id = NodeId.new(r.u64_le() ?? fail .Truncated)
+            let len = (r.u16_le() ?? fail .Truncated).to_u64()
+            if len > MAX_INPUT_TEXT_BYTES {
+                fail .FrameTooLarge
+            }
+            let bytes = r.take(len) ?? fail .Truncated
+            let text = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail .CodecError }
+            .TextChanged { id, text }
+        }
+        _ => fail .InvalidTag
+    }
+}

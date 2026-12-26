@@ -1,0 +1,258 @@
+namespace hema.fallback
+
+/// Formats a numeric data series into a crisp Unicode block-element sparkline (`▁▂▃▄▅▆▇█`)
+/// so even plain-text SSH / Termux / Moshi terminals display live telemetry charts.
+pub fn format_unicode_sparkline(series: [u16]) -> str {
+    if series.is_empty() {
+        return "(no data)"
+    }
+    let blocks: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let min_v: u16 = series[0]
+    let max_v: u16 = series[0]
+    for v in series {
+        if v < min_v { min_v = v }
+        if v > max_v { max_v = v }
+    }
+    let span = if max_v > min_v { (max_v - min_v).to_u64() } else { 1u64 }
+    let out = std.bytes.Bytes.with_capacity(series.len() * 4)
+    for v in series {
+        let idx = if max_v == min_v {
+            3u64
+        } else {
+            ((v - min_v).to_u64() * 7) / span
+        }
+        let clamped = if idx > 7 { 7u64 } else { idx }
+        out.push_str(blocks[clamped])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn render_node<Msg: std.Clone>(
+    tree: hema.kernel.SceneTree,
+    actions: [Msg],
+    node: hema.proto.SceneNode,
+    mut v: tui.View<Msg>,
+    cols: u16,
+    depth: u16,
+) {
+    if depth >= hema.proto.MAX_SCENE_DEPTH {
+        return
+    }
+    let children = tree.children_of(.Some(node.id))
+    let border: tui.Border = if node.props.border { .Rounded } else { .None }
+    let padding = tui.Insets.all(node.props.pad)
+
+    match node.kind {
+        .Box => {
+            let box_cfg = tui.Box {
+                border,
+                padding,
+                gap: node.props.gap,
+                width: .Fill,
+            }
+            if node.props.dir == .Row {
+                v.row(box_cfg) { mut v =>
+                    if !node.props.title.is_empty() {
+                        v.text(node.props.title, .{ bold: true })
+                    }
+                    for ch in children {
+                        render_node(tree, actions, ch, mut v, cols, depth + 1)
+                    }
+                }
+            } else {
+                v.col(box_cfg) { mut v =>
+                    if !node.props.title.is_empty() {
+                        v.text(node.props.title, .{ bold: true })
+                    }
+                    for ch in children {
+                        render_node(tree, actions, ch, mut v, cols, depth + 1)
+                    }
+                }
+            }
+        }
+        .Split => {
+            // Responsive narrow-screen fallback: stack vertically on phones (Termux/Moshi < 64 cols)
+            if cols < 64 {
+                v.col(tui.Box { gap: node.props.gap, width: .Fill }) { mut v =>
+                    for ch in children {
+                        render_node(tree, actions, ch, mut v, cols, depth + 1)
+                    }
+                }
+            } else {
+                v.row(tui.Box { gap: node.props.gap, width: .Fill, height: .Fill }) { mut v =>
+                    for ch in children {
+                        render_node(tree, actions, ch, mut v, cols, depth + 1)
+                    }
+                }
+            }
+        }
+        .Layer => {
+            let key = "layer_${node.id.raw}"
+            v.overlay(key, tui.Overlay {
+                border: .Rounded,
+                padding: tui.Insets.all(1),
+                gap: node.props.gap,
+                anchor: .Center,
+                backdrop: true,
+                trap_focus: true,
+            }) { mut v =>
+                if !node.props.title.is_empty() {
+                    v.text(node.props.title, .{ bold: true })
+                }
+                for ch in children {
+                    render_node(tree, actions, ch, mut v, cols, depth + 1)
+                }
+            }
+        }
+        .Text => {
+            v.text(node.props.text, .{ bold: node.props.bold, dim: node.props.dim })
+        }
+        .Button => {
+            let key = "btn_${node.id.raw}"
+            match node.props.action_id {
+                .Some(aid) => {
+                    let idx = aid.raw.to_u64()
+                    if idx < actions.len() {
+                        let msg = actions[idx].clone()
+                        v.button(key, node.props.text, move msg)
+                    } else {
+                        v.text("[ ${node.props.text} ]", .{ bold: node.props.selected })
+                    }
+                }
+                .None => {
+                    v.text("[ ${node.props.text} ]", .{ bold: node.props.selected })
+                }
+            }
+        }
+        .PtyPane => {
+            v.col(tui.Box { border: .Single, padding: tui.Insets.all(1), width: .Fill }) { mut v =>
+                let heading = if node.props.title.is_empty() { "PTY" } else { node.props.title }
+                v.text("${heading} [pty#${node.props.pty_stream_id}]", .{ bold: true })
+                if node.props.lines.is_empty() {
+                    v.text("(classic fallback pane)", .{ dim: true })
+                } else {
+                    for ln in node.props.lines {
+                        v.text_untrusted(ln, .{})
+                    }
+                }
+            }
+        }
+        .Input => {
+            let lbl = if node.props.title.is_empty() { "" } else { "${node.props.title}: " }
+            v.text("${lbl}> ${node.props.text}", .{})
+        }
+        .VList => {
+            v.col(tui.Box { gap: node.props.gap, width: .Fill }) { mut v =>
+                for ch in children {
+                    render_node(tree, actions, ch, mut v, cols, depth + 1)
+                }
+            }
+        }
+        .Canvas => {
+            v.col(tui.Box { border: .Single, padding: tui.Insets.xy(1, 0), width: .Fill }) { mut v =>
+                let heading = if node.props.title.is_empty() { "Chart" } else { node.props.title }
+                let spark = format_unicode_sparkline(node.props.series)
+                let last_str = if node.props.series.is_empty() {
+                    ""
+                } else {
+                    " ${node.props.series[node.props.series.len() - 1]}${node.props.badge}"
+                }
+                v.text("${heading}:${last_str}", .{ bold: true })
+                v.text(spark, .{ foreground: tui.Color.rgb(72, 210, 196) })
+            }
+        }
+        .Media => {
+            v.text("[media]", .{ dim: true })
+        }
+        .DiffView => {
+            v.col(tui.Box { border: .Single, padding: tui.Insets.xy(1, 0), width: .Fill }) { mut v =>
+                let title = if node.props.title.is_empty() { "Diff" } else { node.props.title }
+                v.text("diff: ${title}", .{ bold: true })
+                for ln in node.props.lines {
+                    if ln.starts_with("+") {
+                        v.text_untrusted(ln, .{ foreground: tui.Color.rgb(80, 220, 120) })
+                    } else if ln.starts_with("-") {
+                        v.text_untrusted(ln, .{ foreground: tui.Color.rgb(240, 100, 100) })
+                    } else if ln.starts_with("@@") {
+                        v.text_untrusted(ln, .{ foreground: tui.Color.rgb(100, 190, 240), dim: true })
+                    } else {
+                        v.text_untrusted(ln, .{ dim: true })
+                    }
+                }
+            }
+        }
+        .ApprovalCard => {
+            v.col(tui.Box { border: .Rounded, padding: tui.Insets.xy(1, 0), gap: 0, width: .Fill }) { mut v =>
+                let tag = if node.props.badge.is_empty() { "" } else { "[${node.props.badge}] " }
+                v.text("${tag}${node.props.title}", .{ bold: true, foreground: tui.Color.rgb(250, 190, 75) })
+                v.text_untrusted(node.props.text, .{ dim: true })
+                v.row(tui.Box { gap: 2 }) { mut v =>
+                    match node.props.action_id {
+                        .Some(aid) => {
+                            let idx = aid.raw.to_u64()
+                            if idx < actions.len() {
+                                let msg = actions[idx].clone()
+                                v.button("appr_${node.id.raw}", "Approve", move msg)
+                            }
+                        }
+                        .None => {}
+                    }
+                    match node.props.secondary_action_id {
+                        .Some(aid) => {
+                            let idx = aid.raw.to_u64()
+                            if idx < actions.len() {
+                                let msg = actions[idx].clone()
+                                v.button("rej_${node.id.raw}", "Reject", move msg)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .StatusInbox => {
+            v.col(tui.Box { border: .Single, padding: tui.Insets.xy(1, 0), width: .Fill }) { mut v =>
+                let heading = if node.props.title.is_empty() { "Inbox" } else { node.props.title }
+                v.text(heading, .{ bold: true })
+                for item in node.props.lines {
+                    if item.starts_with("ok|") {
+                        v.text_untrusted("✓ ${item[3..]}", .{ foreground: tui.Color.rgb(80, 220, 120) })
+                    } else if item.starts_with("err|") {
+                        v.text_untrusted("✗ ${item[4..]}", .{ foreground: tui.Color.rgb(240, 100, 100) })
+                    } else if item.starts_with("run|") {
+                        v.text_untrusted("● ${item[4..]}", .{ foreground: tui.Color.rgb(100, 190, 240) })
+                    } else {
+                        v.text_untrusted("• ${item}", .{})
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Project a retained HemaTUI SceneTree onto a Blood pkg/tui View<Msg>.
+pub fn render_scene<Msg: std.Clone>(
+    tree: hema.kernel.SceneTree,
+    actions: [Msg],
+    mut v: tui.View<Msg>,
+    viewport_cols: u16 = 80,
+) {
+    let roots = tree.children_of(.None)
+    for root in roots {
+        render_node(tree, actions, root, mut v, viewport_cols, 0)
+    }
+}
+
+/// Render a retained HemaTUI SceneTree offscreen into plain terminal rows via tui.TestApp.
+pub fn render_snapshot_text<Msg: std.Clone>(
+    tree: hema.kernel.SceneTree,
+    actions: [Msg],
+    cols: u16,
+    rows: u16,
+) -> str {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.draw() { mut v =>
+        render_scene(tree, actions, mut v, cols)
+    }
+    app.text()
+}

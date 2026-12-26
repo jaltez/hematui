@@ -1,0 +1,57 @@
+namespace hema.kit
+
+@derive(Copy, Eq, Show)
+enum DemoMsg {
+    Inc,
+    TogglePalette,
+    ApproveDeploy,
+    RejectDeploy,
+}
+
+test "kit view builds full workbench scene with sparkline, diff, approval card, inbox, and pty" {
+    let v = View.new<DemoMsg>()
+    v.split_h("main", 3000) { mut v =>
+        v.panel("nav", "Services") { mut v =>
+            v.button("inc", "Increment", .Inc, true)
+            v.button("pal", "Open Palette", .TogglePalette)
+            v.status_inbox("inbox", "Inbox", ["ok|tests passed", "run|deploying edge"])
+        }
+        v.col("right", .{ gap: 1 }) { mut v =>
+            v.sparkline("lat", "P95 Latency", [12u16, 18u16, 25u16, 16u16], "ms")
+            v.diff_view("diff", "frame.blood", ["@@ -1,2 +1,2 @@", "-old", "+new"])
+            v.approval_card("appr", ApprovalCardSpec { title: "Run Migration", command: "blood run migrate", risk_badge: "MED" }, .ApproveDeploy, .RejectDeploy)
+            v.pty_pane("term", "Remote Shell", 1)
+        }
+    }
+    v.layer("palette", "Command Palette", 100, .Pop) { mut v =>
+        v.text("hint", "Type a command...", .{ dim: true })
+    }
+    let (tree, actions) = v.finish()
+    assert tree.len() == 12
+    assert actions.len() == 4
+    assert actions[2] == .ApproveDeploy
+    assert actions[3] == .RejectDeploy
+}
+
+test "fuzzy Command Palette ranks best matches via pkg/fuzzy and VListWindow bounds huge lists" {
+    let entries: Vec<CommandEntry<DemoMsg>> = [
+        CommandEntry { label: "Open Palette", shortcut: "Ctrl+K", msg: .TogglePalette },
+        CommandEntry { label: "Approve Production Deploy", shortcut: "Ctrl+A", msg: .ApproveDeploy },
+        CommandEntry { label: "Reject Staging Deploy", shortcut: "Ctrl+R", msg: .RejectDeploy },
+        CommandEntry { label: "Increment Counter", shortcut: "+", msg: .Inc },
+    ]
+    let filtered = filter_commands(entries, "apd")
+    assert filtered.len() >= 1
+    assert filtered[0].msg == .ApproveDeploy
+
+    let v = View.new<DemoMsg>()
+    v.command_palette("cp", "Commands", "dep", entries, .TogglePalette)
+    let (tree, actions) = v.finish()
+    assert tree.len() >= 4
+    assert actions.len() >= 3
+
+    let win = compute_vlist_window(100_000, 50_000, 20, 4)
+    assert win.first == 49_996
+    assert win.end == 50_024
+    assert (win.end - win.first) == 28
+}

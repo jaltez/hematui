@@ -1,0 +1,28 @@
+namespace hema.ops
+
+test "parse_git_status extracts changed files and HemaOps renders fuzzy palette + VList cleanly" {
+    let sample = " M packages/hema_proto/frame.blood\n?? apps/hema_ops/main.blood\n A README.md\n"
+    let parsed = parse_git_status(sample)
+    assert parsed.len() == 3
+    assert parsed[0].path == "packages/hema_proto/frame.blood"
+    assert parsed[1].path == "apps/hema_ops/main.blood"
+
+    let st = OpsState {
+        branch: "main",
+        files: parsed,
+        selected: 0,
+        diff_lines: ["@@ -1,2 +1,2 @@", "-old", "+new"],
+        palette_open: true,
+        palette_query: "git",
+        stage_decision: "pending",
+    }
+    let _ = update(mut st, .NextFile)
+    assert st.selected == 1
+
+    let v = hema.kit.View.new<OpsMsg>()
+    draw(st, mut v)
+    let (tree, actions) = v.finish()
+    let txt = hema.fallback.render_snapshot_text(tree, actions, 96, 26)
+    assert txt.contains("HemaOps")
+    assert txt.contains("HemaOps Commands (pkg/fuzzy)")
+}

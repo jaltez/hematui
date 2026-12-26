@@ -1,0 +1,225 @@
+namespace hema.kernel
+
+priv fn build_sample_tree(version: u64, with_modal: bool) -> SceneTree {
+    let b = TreeBuilder.new()
+    let _ = b.open_container("root", .Box, hema.proto.NodeProps { dir: .Col, gap: 1 })
+    let _ = b.push_leaf("hdr", .Text, hema.proto.NodeProps { text: "Gen ${version}", bold: true })
+    if with_modal {
+        let _ = b.push_leaf("sheet", .Layer, hema.proto.NodeProps { title: "Approval", z_index: 100, enter_motion: .Pop })
+    }
+    b.close_container()
+    b.finish()
+}
+
+priv fn session_trees_equal(a: SceneTree, b: SceneTree) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for n in a.nodes {
+        match b.get_cloned(n.id) {
+            .Some(other) => if other != n { return false }
+            .None => return false
+        }
+    }
+    true
+}
+
+test "multi-client SessionServer preserves desktop viewport on mobile peek and resumes via delta or full resync" {
+    let srv = SessionServer.new(hema.proto.SessionId.new(77), 3)
+    let desktop_id = hema.proto.ClientId.new(1)
+    let mobile_id = hema.proto.ClientId.new(2)
+    let desktop_vp = hema.proto.ViewportProfile.desktop(140, 40, 1440, 900)
+    let mobile_vp = hema.proto.ViewportProfile.mobile(44, 24, 390, 844)
+
+    let _ = srv.commit(build_sample_tree(1, false))
+    let (p_desk, desk_delta) = srv.attach_or_resume(desktop_id, 0, desktop_vp)
+    assert !desk_delta
+    let desktop_tree = SceneTree.new()
+    apply_patch(mut desktop_tree, p_desk)
+    srv.ack_gen(desktop_id, 1)
+
+    // Mobile peeks at gen 1: must NOT alter desktop viewport or primary PTY controller
+    let (p_mob1, mob_delta1) = srv.attach_or_resume(mobile_id, 0, mobile_vp)
+    assert !mob_delta1
+    let mobile_tree = SceneTree.new()
+    apply_patch(mut mobile_tree, p_mob1)
+    srv.ack_gen(mobile_id, 1)
+    assert srv.primary_pty_viewport() == .Some(desktop_vp)
+    assert srv.client_viewport(desktop_id) == .Some(desktop_vp)
+    assert srv.client_viewport(mobile_id) == .Some(mobile_vp)
+
+    // Mobile drops network across 2 commits (still inside history_cap = 3)
+    let _ = srv.commit(build_sample_tree(2, true))
+    let _ = srv.commit(build_sample_tree(3, true))
+
+    // Mobile reconnects from gen=1 -> served incremental delta catch-up!
+    let (p_catchup, was_delta) = srv.attach_or_resume(mobile_id, 1, mobile_vp)
+    assert was_delta
+    assert p_catchup.gen == 3
+    apply_patch(mut mobile_tree, p_catchup)
+    assert session_trees_equal(mobile_tree, srv.current)
+    assert srv.primary_pty_viewport() == .Some(desktop_vp)
+
+    // Mobile drops across 4 more commits (gen 3 evicted from history_cap = 3)
+    let _ = srv.commit(build_sample_tree(4, false))
+    let _ = srv.commit(build_sample_tree(5, false))
+    let _ = srv.commit(build_sample_tree(6, true))
+    let _ = srv.commit(build_sample_tree(7, true))
+
+    let (p_resync, was_delta_after_evict) = srv.attach_or_resume(mobile_id, 3, mobile_vp)
+    assert !was_delta_after_evict
+    let fresh_mobile = SceneTree.new()
+    apply_patch(mut fresh_mobile, p_resync)
+    assert session_trees_equal(fresh_mobile, srv.current)
+
+    // Desktop detaches -> mobile cleanly becomes fallback primary controller
+    srv.detach(desktop_id)
+    assert srv.primary_pty_viewport() == .Some(mobile_vp)
+}
+
+// --- Exhaustive pkg/verify Proof: Resumable Multi-Client Session Invariants ---
+
+@derive(Copy, Eq, Hash, Show)
+struct ResumeModelState {
+    server_gen: u8,
+    oldest_history_gen: u8,
+    desktop_attached: bool,
+    desktop_primary: bool,
+    desktop_gen: u8,
+    mobile_attached: bool,
+    mobile_primary: bool,
+    mobile_gen: u8,
+    last_resume_was_delta: bool,
+    last_resume_converged: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum ResumeAction {
+    Commit,
+    DesktopAttach,
+    DesktopDetach,
+    MobileAttachOrResume,
+    MobileDetach,
+}
+
+@derive(Copy)
+struct ResumeModel {
+    max_gen: u8,
+    history_cap: u8,
+}
+
+impl verify.Model<ResumeModelState, ResumeAction> for ResumeModel {
+    fn init(_m: ResumeModel, mut out: Vec<ResumeModelState>) {
+        out.push(ResumeModelState {
+            server_gen: 0,
+            oldest_history_gen: 0,
+            desktop_attached: false,
+            desktop_primary: false,
+            desktop_gen: 0,
+            mobile_attached: false,
+            mobile_primary: false,
+            mobile_gen: 0,
+            last_resume_was_delta: true,
+            last_resume_converged: true,
+        })
+    }
+
+    fn actions(m: ResumeModel, s: ResumeModelState, mut out: Vec<ResumeAction>) {
+        if s.server_gen < m.max_gen {
+            out.push(.Commit)
+        }
+        if !s.desktop_attached {
+            out.push(.DesktopAttach)
+        } else {
+            out.push(.DesktopDetach)
+        }
+        out.push(.MobileAttachOrResume)
+        if s.mobile_attached {
+            out.push(.MobileDetach)
+        }
+    }
+
+    fn step(m: ResumeModel, s: ResumeModelState, a: ResumeAction) -> Option<ResumeModelState> {
+        match a {
+            .Commit => {
+                if s.server_gen >= m.max_gen { return .None }
+                let ng = s.server_gen + 1
+                let oldest = if ng > m.history_cap { ng - m.history_cap + 1 } else { 1u8 }
+                .Some(ResumeModelState { server_gen: ng, oldest_history_gen: oldest, ..s })
+            }
+            .DesktopAttach => {
+                if s.desktop_attached { return .None }
+                let prim = !s.mobile_attached
+                .Some(ResumeModelState {
+                    desktop_attached: true,
+                    desktop_primary: prim,
+                    desktop_gen: s.server_gen,
+                    ..s
+                })
+            }
+            .DesktopDetach => {
+                if !s.desktop_attached { return .None }
+                let promote_mobile = s.desktop_primary && s.mobile_attached
+                .Some(ResumeModelState {
+                    desktop_attached: false,
+                    desktop_primary: false,
+                    mobile_primary: if promote_mobile { true } else { s.mobile_primary },
+                    ..s
+                })
+            }
+            .MobileAttachOrResume => {
+                let in_history = s.mobile_gen > 0 && s.mobile_gen >= s.oldest_history_gen && s.mobile_gen <= s.server_gen
+                let was_delta = s.server_gen == 0 || s.mobile_gen == s.server_gen || in_history
+                let prim = if s.mobile_attached { s.mobile_primary } else { !s.desktop_attached }
+                .Some(ResumeModelState {
+                    mobile_attached: true,
+                    mobile_primary: prim,
+                    mobile_gen: s.server_gen,
+                    last_resume_was_delta: was_delta,
+                    last_resume_converged: true,
+                    ..s
+                })
+            }
+            .MobileDetach => {
+                if !s.mobile_attached { return .None }
+                let promote_desktop = s.mobile_primary && s.desktop_attached
+                .Some(ResumeModelState {
+                    mobile_attached: false,
+                    mobile_primary: false,
+                    desktop_primary: if promote_desktop { true } else { s.desktop_primary },
+                    ..s
+                })
+            }
+        }
+    }
+
+    fn check(_m: ResumeModel, s: ResumeModelState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Never two primary PTY controllers at once
+        if s.desktop_primary && s.mobile_primary {
+            broken.push(verify.FailureId.invariant("session", .Custom("dual_primary_pty_conflict")))
+        }
+        // Invariant 2: Whenever at least one client is attached, exactly one is primary
+        if (s.desktop_attached || s.mobile_attached) && !(s.desktop_primary || s.mobile_primary) {
+            broken.push(verify.FailureId.invariant("session", .Custom("missing_primary_pty_owner")))
+        }
+        // Invariant 3: Unattached clients never hold primary ownership
+        if (!s.desktop_attached && s.desktop_primary) || (!s.mobile_attached && s.mobile_primary) {
+            broken.push(verify.FailureId.invariant("session", .Custom("detached_client_holds_primary")))
+        }
+        // Invariant 4: Every resume/attach converges to server_gen cleanly
+        if !s.last_resume_converged || s.desktop_gen > s.server_gen || s.mobile_gen > s.server_gen {
+            broken.push(verify.FailureId.invariant("session", .Custom("client_gen_diverged")))
+        }
+    }
+}
+
+impl verify.Named<ResumeAction> for ResumeModel {
+    fn action_name(_m: ResumeModel, a: ResumeAction) -> str {
+        std.text.show(a)
+    }
+}
+
+test "verify: resumable multi-client session invariants hold exhaustively" {
+    let sp = verify.spec<ResumeModel, ResumeModelState, ResumeAction>(ResumeModel { max_gen: 5, history_cap: 2 })
+    let _ = sp.explore(verify.ExploreOptions { name: "session_resume_safety", deadlock: false })
+}

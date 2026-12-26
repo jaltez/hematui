@@ -1,0 +1,218 @@
+namespace hema.app
+
+/// Configuration for an optional continuous interactive PTY attached to a HemaProto app.
+@derive(Eq, Show)
+pub struct PtyShellConfig {
+    pub stream_id: u16 = 1,
+    pub program: str = "/bin/sh",
+    pub args: Vec<str> = Vec.new<str>(),
+    pub rows: u16 = 24,
+    pub cols: u16 = 80,
+}
+
+/// Runs a live framed binary `HemaProto` server over `stdin`/`stdout` multiplexed
+/// continuously with a real OS `hema.pty.PtyBridge` (POSIX PTY / Windows ConPTY).
+///
+/// Concurrency & priority guarantees:
+/// - A scoped `std.tasks` worker reads client frames from `stdin` into a bounded channel.
+/// - The main loop owns `AppServer`, `MuxState`, and the linear `PtyBridge`:
+///   * `Channel.Control` & `Channel.Input` always preempt `Channel.Pty` bursts.
+///   * Incoming `Channel.Pty` frames forward keystrokes straight into the live shell.
+///   * `PtyBridge.resize` is applied ONLY from the primary PTY controller's viewport.
+///   * `Channel.Pty` output is credit-paced via `hema.proto.MuxState` (replenished by
+///     `Control.WindowUpdate` or automatic fair refill for legacy hosts).
+pub fn serve_proto_with_live_pty<S, Msg: std.Clone + std.Storable>(
+    move initial: S,
+    pty_cfg: PtyShellConfig,
+    draw: |S, mut hema.kit.View<Msg>| -> () from { draw },
+    update: |mut S, move Msg| -> AppAction,
+) needs {
+    std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc
+} fails { std.sys.IoError, hema.proto.WireError } {
+    let srv = AppServer.new<S, Msg>(move initial)
+    let first = srv.emit_delta(draw)?
+    std.sys.Stdio.write_out(first)?
+
+    let bridge = hema.pty.PtyBridge.spawn(
+        pty_cfg.stream_id,
+        pty_cfg.program,
+        pty_cfg.args,
+        pty_cfg.rows,
+        pty_cfg.cols,
+    )?
+
+    let in_ch = std.sync.Channel.new<hema.proto.Frame>(64)
+    let last_pty_rows = pty_cfg.rows
+    let last_pty_cols = pty_cfg.cols
+
+    let run_ok: Option<bool> = .None
+    scope {
+        let reader_task = fork {
+            let in_sink = in_ch.sink()
+            defer std.sync.Sink.release(move in_sink)
+            let stream = hema.transport.FrameStream.new()
+            let buf = std.bytes.Bytes.with_capacity(4096)
+            while true {
+                buf.clear()
+                let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
+                    std.sys.IoError { .. } => 0u64
+                }
+                if n == 0 {
+                    break
+                }
+                stream.push_bytes(buf.view_of())
+                while true {
+                    let next: Option<hema.proto.Frame> = try { stream.next_frame()? } catch {
+                        hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => .None
+                    }
+                    match next {
+                        .Some(frame) => {
+                            if in_sink.send(move frame) is .Err(_) {
+                                break
+                            }
+                        }
+                        .None => break
+                    }
+                }
+            }
+        }
+
+        run_ok = try {
+            let mux = hema.proto.MuxState.new(16, 16)
+            let pty_backlog = Vec.new<hema.proto.Frame>()
+            let stdin_closed = false
+
+            while !srv.closed && !stdin_closed {
+                let drained = 0u64
+                while !srv.closed && drained < 32 {
+                    match in_ch.try_recv() {
+                        .Ok(frame) => {
+                            drained += 1
+                            if frame.channel == .Pty && frame.stream_id == bridge.stream_id {
+                                bridge.write_input(frame.payload)?
+                            } else {
+                                if frame.channel == .Control {
+                                    let maybe_ctrl: Option<hema.proto.ControlMsg> = try { .Some(hema.proto.decode_control(frame.payload)?) } catch {
+                                        hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => .None
+                                    }
+                                    if maybe_ctrl is .Some(.WindowUpdate { channel: .Pty, credits, .. }) {
+                                        for _ in 0..credits.to_u64() {
+                                            mux = mux.step(.GrantPtyCredit) ?? mux
+                                        }
+                                    }
+                                }
+
+                                let out_frames = srv.handle_frame(frame, draw, update)?
+                                for wire in out_frames {
+                                    std.sys.Stdio.write_out(wire)?
+                                }
+
+                                match srv.session.primary_pty_viewport() {
+                                    .Some(vp) => {
+                                        if vp.rows > 0 && vp.cols > 0 && (vp.rows != last_pty_rows || vp.cols != last_pty_cols) {
+                                            let resized = try { bridge.resize(vp.rows, vp.cols)?; true } catch {
+                                                std.sys.IoError { .. } => false
+                                            }
+                                            if resized {
+                                                last_pty_rows = vp.rows
+                                                last_pty_cols = vp.cols
+                                            }
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .Err(.Empty) => break
+                        .Err(.Closed) => {
+                            stdin_closed = true
+                            break
+                        }
+                    }
+                }
+
+                if srv.closed || stdin_closed {
+                    break
+                }
+
+                match bridge.read_frame(15)? {
+                    .Some(pty_frame) => {
+                        if pty_backlog.len() < 16 {
+                            pty_backlog.push(move pty_frame)
+                        }
+                    }
+                    .None => {}
+                }
+
+                if !pty_backlog.is_empty() {
+                    if mux.pty_credits == 0 {
+                        mux = mux.step(.GrantPtyCredit) ?? mux
+                    }
+                    let sent_now = Vec.new<hema.proto.Frame>()
+                    let remaining = Vec.new<hema.proto.Frame>()
+                    for pf in move pty_backlog {
+                        if mux.pty_credits > 0 {
+                            mux = mux.step(.Enqueue(.Pty)) ?? mux
+                            mux = mux.step(.SendNext) ?? mux
+                            sent_now.push(move pf)
+                        } else {
+                            remaining.push(move pf)
+                        }
+                    }
+                    pty_backlog = move remaining
+                    for pf in sent_now {
+                        let wire = hema.proto.encode_frame(pf, false)?
+                        std.sys.Stdio.write_out(wire)?
+                    }
+                }
+            }
+            true
+        }
+
+        std.sync.Channel.close(in_ch)
+        let _ = std.tasks.Task.join_ok(move reader_task)
+    }
+
+    std.sync.Channel.release(move in_ch)
+    let _ = bridge.close()
+    if run_ok != .Some(true) {
+        fail hema.proto.WireError.CodecError
+    }
+}
+
+/// Zero-flag single entry point for HemaTUI apps:
+/// Auto-negotiates `HemaProto` (non-TTY pipe or `HEMA` APC ack) vs classic terminal
+/// interactive fallback (`hema.fallback.run_interactive`) without requiring CLI flags.
+pub fn run_auto<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+    move initial: S,
+    title: str,
+    pty_cfg: PtyShellConfig,
+    draw: |S, mut hema.kit.View<Msg>| -> () from { draw },
+    update: |mut S, move Msg| -> AppAction,
+) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.tasks.Tasks, pty.PtySys,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+} fails { std.sys.IoError, hema.proto.WireError } {
+    let args = std.os.args()
+    let env_mode = std.sys.Env.var("HEMA_MODE")
+    let (is_tty, reply) = if args.len() > 0 && (args[0] == "--proto" || args[0] == "--interactive" || args[0] == "-i" || args[0] == "--snapshot") {
+        (false, Option<hema.proto.HandshakeEvent>.None)
+    } else {
+        probe_current_terminal()
+    }
+    let (mode, _hs) = resolve_launch_mode(args, env_mode, is_tty, reply)
+    match mode {
+        .Proto => {
+            serve_proto_with_live_pty(move initial, pty_cfg, draw, update)?
+            0u8
+        }
+        .ClassicInteractive => {
+            let state = initial
+            let status = run_classic_interactive(mut state, title, draw, update)
+            if status == 0 { 0u8 } else { 1u8 }
+        }
+        .Snapshot => {
+            0u8
+        }
+    }
+}

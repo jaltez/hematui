@@ -1,0 +1,13 @@
+Package {
+    name: "hema.ws.bridge"
+    version: "0.1.0"
+    entry: "hema.ws.bridge.main"
+    caps: [.Env, .Stdio, .Fs, .Net, .Process, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "hema.proto", caps: [] }
+        Dep { name: "hema.transport", caps: [.Stdio, .Process, .Clock] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

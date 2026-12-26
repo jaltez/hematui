@@ -1,0 +1,246 @@
+namespace hema.proto
+
+pub const PROTOCOL_VERSION: u16 = 1
+pub const MAX_FRAME_WIRE_BYTES: u32 = 1048576
+pub const MAX_DECOMPRESSED_BYTES: u64 = 8388608
+pub const MAX_SCENE_DEPTH: u16 = 64
+pub const MAX_SERIES_LEN: u16 = 256
+pub const MAX_LINES_LEN: u16 = 512
+
+pub const FLAG_COMPRESSED_LZ4: u8 = 1
+pub const FLAG_DICT_LZ4: u8 = 2
+pub const FLAG_COMMIT: u8 = 4
+
+@derive(Copy, Eq, Hash, Show)
+pub struct NodeId {
+    pub raw: u64,
+}
+
+pub fn NodeId.new(raw: u64) -> NodeId {
+    NodeId { raw }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ActionId {
+    pub raw: u32,
+}
+
+pub fn ActionId.new(raw: u32) -> ActionId {
+    ActionId { raw }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SessionId {
+    pub raw: u64,
+}
+
+pub fn SessionId.new(raw: u64) -> SessionId {
+    SessionId { raw }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ClientId {
+    pub raw: u32,
+}
+
+pub fn ClientId.new(raw: u32) -> ClientId {
+    ClientId { raw }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Channel {
+    Control,
+    Scene,
+    Input,
+    Pty,
+    Assets,
+}
+
+pub fn Channel.to_u8(c: Channel) -> u8 {
+    match c {
+        .Control => 0
+        .Scene => 1
+        .Input => 2
+        .Pty => 3
+        .Assets => 4
+    }
+}
+
+pub fn Channel.from_u8(b: u8) -> Option<Channel> {
+    match b {
+        0 => .Some(.Control)
+        1 => .Some(.Scene)
+        2 => .Some(.Input)
+        3 => .Some(.Pty)
+        4 => .Some(.Assets)
+        _ => .None
+    }
+}
+
+/// Closed semantic node catalog tailored to technical, ops, and agent TUIs.
+@derive(Copy, Eq, Hash, Show)
+pub enum NodeKind {
+    Box,
+    Split,
+    Layer,
+    Text,
+    Button,
+    Input,
+    VList,
+    Canvas,
+    Media,
+    PtyPane,
+    DiffView,
+    ApprovalCard,
+    StatusInbox,
+}
+
+pub fn NodeKind.to_u8(k: NodeKind) -> u8 {
+    match k {
+        .Box => 0
+        .Split => 1
+        .Layer => 2
+        .Text => 3
+        .Button => 4
+        .Input => 5
+        .VList => 6
+        .Canvas => 7
+        .Media => 8
+        .PtyPane => 9
+        .DiffView => 10
+        .ApprovalCard => 11
+        .StatusInbox => 12
+    }
+}
+
+pub fn NodeKind.from_u8(b: u8) -> Option<NodeKind> {
+    match b {
+        0 => .Some(.Box)
+        1 => .Some(.Split)
+        2 => .Some(.Layer)
+        3 => .Some(.Text)
+        4 => .Some(.Button)
+        5 => .Some(.Input)
+        6 => .Some(.VList)
+        7 => .Some(.Canvas)
+        8 => .Some(.Media)
+        9 => .Some(.PtyPane)
+        10 => .Some(.DiffView)
+        11 => .Some(.ApprovalCard)
+        12 => .Some(.StatusInbox)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Direction {
+    Col,
+    Row,
+    Stack,
+}
+
+pub fn Direction.to_u8(d: Direction) -> u8 {
+    match d {
+        .Col => 0
+        .Row => 1
+        .Stack => 2
+    }
+}
+
+pub fn Direction.from_u8(b: u8) -> Option<Direction> {
+    match b {
+        0 => .Some(.Col)
+        1 => .Some(.Row)
+        2 => .Some(.Stack)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MotionPreset {
+    Instant,
+    Pop,
+    Snap,
+    Glide,
+    Crisp,
+    Exit,
+}
+
+pub fn MotionPreset.to_u8(m: MotionPreset) -> u8 {
+    match m {
+        .Instant => 0
+        .Pop => 1
+        .Snap => 2
+        .Glide => 3
+        .Crisp => 4
+        .Exit => 5
+    }
+}
+
+pub fn MotionPreset.from_u8(b: u8) -> Option<MotionPreset> {
+    match b {
+        0 => .Some(.Instant)
+        1 => .Some(.Pop)
+        2 => .Some(.Snap)
+        3 => .Some(.Glide)
+        4 => .Some(.Crisp)
+        5 => .Some(.Exit)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct NodeProps {
+    pub title: str = "",
+    pub text: str = "",
+    pub badge: str = "",
+    pub action_id: Option<ActionId> = .None,
+    pub secondary_action_id: Option<ActionId> = .None,
+    pub dir: Direction = .Col,
+    pub gap: u8 = 0,
+    pub pad: u8 = 0,
+    pub z_index: u16 = 0,
+    pub split_ratio_bp: u16 = 5000,
+    pub selected: bool = false,
+    pub disabled: bool = false,
+    pub bold: bool = false,
+    pub dim: bool = false,
+    pub border: bool = false,
+    pub enter_motion: MotionPreset = .Instant,
+    pub pty_stream_id: u16 = 0,
+    pub series: Vec<u16> = Vec.new<u16>(),
+    pub lines: Vec<str> = Vec.new<str>(),
+}
+
+@derive(Eq, Show)
+pub struct SceneNode {
+    pub id: NodeId,
+    pub kind: NodeKind,
+    pub parent: Option<NodeId>,
+    pub order: u32,
+    pub props: NodeProps,
+}
+
+@derive(Eq, Show)
+pub enum PatchOp {
+    Create(SceneNode),
+    Update(SceneNode),
+    Remove(NodeId),
+    Animate { id: NodeId, preset: MotionPreset, delay_ms: u16 },
+}
+
+@derive(Eq, Show)
+pub struct ScenePatch {
+    pub gen: u64,
+    pub ops: Vec<PatchOp>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    Truncated,
+    InvalidChannel,
+    FrameTooLarge,
+    DecompressLimit,
+    CodecError,
+    InvalidTag,
+}

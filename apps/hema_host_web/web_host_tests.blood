@@ -1,0 +1,80 @@
+namespace hema.host.web
+
+test "hema-host-web produces valid 12-plane ui.web.Surface frames on both desktop and mobile viewports" {
+    let b = hema.kernel.TreeBuilder.new()
+    let _ = b.open_container("split", .Split, hema.proto.NodeProps { dir: .Row, gap: 1 })
+    let _ = b.open_container("nav", .Box, hema.proto.NodeProps { title: "Sidebar", border: true })
+    let _ = b.push_leaf("b0", .Button, hema.proto.NodeProps { text: "Refresh", action_id: .Some(hema.proto.ActionId.new(0)) })
+    b.close_container()
+    let _ = b.open_container("main", .Box, hema.proto.NodeProps { dir: .Col, gap: 1 })
+    let _ = b.push_leaf("lat", .Canvas, hema.proto.NodeProps { title: "Latency", badge: "ms", series: [15u16, 30u16, 45u16, 20u16] })
+    let _ = b.push_leaf("diff", .DiffView, hema.proto.NodeProps { title: "proto.blood", lines: ["@@ -1 +1 @@", "-a", "+b"] })
+    let _ = b.push_leaf("pty", .PtyPane, hema.proto.NodeProps { title: "Shell", pty_stream_id: 1 })
+    b.close_container()
+    b.close_container()
+    let patch = hema.kernel.diff_trees(hema.kernel.SceneTree.new(), b.finish(), 1)
+    let wire = hema.proto.encode_frame(hema.proto.Frame {
+        channel: .Scene,
+        flags: hema.proto.FLAG_COMMIT,
+        stream_id: 0,
+        payload: hema.proto.encode_patch(patch)?,
+    }, true)?
+
+    // Desktop Wide surface
+    let desk_app = WebAppState.new(hema.proto.ViewportProfile.desktop(140, 40, 1280, 800))
+    let _ = desk_app.session.apply_wire_frame(wire)?
+    desk_app.session.feed_pty(1, std.bytes.of_str("ready$ ls\r\n"))
+    let desk_surf = ui.web.Surface.open<WebMsg>(1280.0, 800.0, false)
+    let desk_hdr = step_web_surface(mut desk_surf, mut desk_app, 16_000_000u64)
+    assert desk_hdr.quads > 0
+    assert desk_hdr.runs > 0
+
+    // Mobile Compact surface (drawer closed vs open)
+    let mob_app = WebAppState.new(hema.proto.ViewportProfile.mobile(44, 24, 390, 844))
+    let _ = mob_app.session.apply_wire_frame(wire)?
+    let mob_surf = ui.web.Surface.open<WebMsg>(390.0, 844.0, false)
+    let mob_closed = step_web_surface(mut mob_surf, mut mob_app, 16_000_000u64)
+    assert mob_closed.quads > 0
+    assert mob_closed.controls > 0
+
+    mob_app.session.toggle_drawer()
+    let mob_open = step_web_surface(mut mob_surf, mut mob_app, 32_000_000u64)
+    assert mob_open.quads >= mob_closed.quads
+}
+
+test "WASM handle ABI pushes LZ4 HemaProto frames, renders ABI v2 header, and queues Control.Resume" {
+    let h = create_surface_handle(390.0, 844.0, 0)
+    assert h != 0
+    defer destroy_surface_handle(h)
+
+    let b = hema.kernel.TreeBuilder.new()
+    let _ = b.open_container("card", .Box, hema.proto.NodeProps { title: "Mobile Web", border: true })
+    let _ = b.push_leaf("btn", .Button, hema.proto.NodeProps { text: "Approve", action_id: .Some(hema.proto.ActionId.new(7)) })
+    b.close_container()
+    let patch = hema.kernel.diff_trees(hema.kernel.SceneTree.new(), b.finish(), 4)
+    let wire = hema.proto.encode_frame(hema.proto.Frame {
+        channel: .Scene,
+        flags: hema.proto.FLAG_COMMIT,
+        stream_id: 0,
+        payload: hema.proto.encode_patch(patch)?,
+    }, true)?
+
+    assert push_wire_handle(h, wire) == 1u32
+    assert session_gen_handle(h) == 4u64
+
+    let header_buf: [u32; 32] = [0u32; 32]
+    assert step_surface_handle(h, 16_000_000u64, 0u32, 0u32, 0, 0, mut header_buf) == 1u32
+    assert header_buf[0] == ui.web.ABI_VERSION
+
+    // Queue Control.Resume and verify popped wire bytes decode to Resume { last_acked_gen: 4 }
+    assert queue_resume_handle(h, 99u32) == 1u32
+    let out_buf = std.bytes.Bytes.zeroed(256)
+    let out_slice = out_buf.slice_mut(0, 256)
+    let n = pop_wire_handle(h, mut out_slice)
+    assert n > 8u32
+    let view = out_buf.view_of()
+    let (frame, _) = hema.proto.decode_frame(view[0..n.to_u64()])?
+    assert frame.channel == .Control
+    let ctrl = hema.proto.decode_control(frame.payload)?
+    assert ctrl is .Resume { last_acked_gen: 4, .. }
+}

@@ -1,0 +1,221 @@
+namespace hema.proto
+
+priv fn write_str(mut w: std.bytes.Writer, s: str) fails { WireError } {
+    let b = std.bytes.of_str(s)
+    if b.len() > 65535 {
+        fail .FrameTooLarge
+    }
+    w.push_u16_le(b.len().to_u16())
+    w.push_bytes(b)
+}
+
+priv fn read_str(mut r: std.bytes.Reader) -> str fails { WireError } {
+    let n = r.u16_le() ?? fail .Truncated
+    let bytes = r.take(n.to_u64()) ?? fail .Truncated
+    try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail .CodecError }
+}
+
+priv fn write_opt_action(mut w: std.bytes.Writer, act: Option<ActionId>) {
+    match act {
+        .Some(a) => {
+            w.push_u8(1)
+            w.push_u32_le(a.raw)
+        }
+        .None => w.push_u8(0)
+    }
+}
+
+priv fn read_opt_action(mut r: std.bytes.Reader) -> Option<ActionId> fails { WireError } {
+    let has = r.u8() ?? fail .Truncated
+    if has == 1 {
+        .Some(ActionId.new(r.u32_le() ?? fail .Truncated))
+    } else if has == 0 {
+        .None
+    } else {
+        fail .InvalidTag
+    }
+}
+
+priv fn write_node(mut w: std.bytes.Writer, n: SceneNode) fails { WireError } {
+    w.push_u64_le(n.id.raw)
+    w.push_u8(n.kind.to_u8())
+    match n.parent {
+        .Some(p) => {
+            w.push_u8(1)
+            w.push_u64_le(p.raw)
+        }
+        .None => w.push_u8(0)
+    }
+    w.push_u32_le(n.order)
+    write_str(mut w, n.props.title)?
+    write_str(mut w, n.props.text)?
+    write_str(mut w, n.props.badge)?
+    write_opt_action(mut w, n.props.action_id)
+    write_opt_action(mut w, n.props.secondary_action_id)
+    w.push_u8(n.props.dir.to_u8())
+    w.push_u8(n.props.gap)
+    w.push_u8(n.props.pad)
+    w.push_u16_le(n.props.z_index)
+    w.push_u16_le(n.props.split_ratio_bp)
+    let bits: u8 = (if n.props.selected { 1u8 } else { 0u8 })
+        | (if n.props.disabled { 2u8 } else { 0u8 })
+        | (if n.props.bold { 4u8 } else { 0u8 })
+        | (if n.props.dim { 8u8 } else { 0u8 })
+        | (if n.props.border { 16u8 } else { 0u8 })
+    w.push_u8(bits)
+    w.push_u8(n.props.enter_motion.to_u8())
+    w.push_u16_le(n.props.pty_stream_id)
+
+    if n.props.series.len() > MAX_SERIES_LEN.to_u64() {
+        fail .FrameTooLarge
+    }
+    w.push_u16_le(n.props.series.len().to_u16())
+    for pt in n.props.series {
+        w.push_u16_le(pt)
+    }
+
+    if n.props.lines.len() > MAX_LINES_LEN.to_u64() {
+        fail .FrameTooLarge
+    }
+    w.push_u16_le(n.props.lines.len().to_u16())
+    for line in n.props.lines {
+        write_str(mut w, line)?
+    }
+}
+
+priv fn read_node(mut r: std.bytes.Reader) -> SceneNode fails { WireError } {
+    let id = NodeId.new(r.u64_le() ?? fail .Truncated)
+    let kind = NodeKind.from_u8(r.u8() ?? fail .Truncated) ?? fail .InvalidTag
+    let has_parent = r.u8() ?? fail .Truncated
+    let parent: Option<NodeId> = if has_parent == 1 {
+        .Some(NodeId.new(r.u64_le() ?? fail .Truncated))
+    } else if has_parent == 0 {
+        .None
+    } else {
+        fail .InvalidTag
+    }
+    let order = r.u32_le() ?? fail .Truncated
+    let title = read_str(mut r)?
+    let text = read_str(mut r)?
+    let badge = read_str(mut r)?
+    let action_id = read_opt_action(mut r)?
+    let secondary_action_id = read_opt_action(mut r)?
+    let dir = Direction.from_u8(r.u8() ?? fail .Truncated) ?? fail .InvalidTag
+    let gap = r.u8() ?? fail .Truncated
+    let pad = r.u8() ?? fail .Truncated
+    let z_index = r.u16_le() ?? fail .Truncated
+    let split_ratio_bp = r.u16_le() ?? fail .Truncated
+    let bits = r.u8() ?? fail .Truncated
+    let enter_motion = MotionPreset.from_u8(r.u8() ?? fail .Truncated) ?? fail .InvalidTag
+    let pty_stream_id = r.u16_le() ?? fail .Truncated
+
+    let series_len = r.u16_le() ?? fail .Truncated
+    if series_len > MAX_SERIES_LEN {
+        fail .FrameTooLarge
+    }
+    let series = Vec.with_capacity<u16>(series_len.to_u64())
+    for _ in 0..series_len.to_u64() {
+        series.push(r.u16_le() ?? fail .Truncated)
+    }
+
+    let lines_len = r.u16_le() ?? fail .Truncated
+    if lines_len > MAX_LINES_LEN {
+        fail .FrameTooLarge
+    }
+    let lines = Vec.with_capacity<str>(lines_len.to_u64())
+    for _ in 0..lines_len.to_u64() {
+        lines.push(read_str(mut r)?)
+    }
+
+    SceneNode {
+        id,
+        kind,
+        parent,
+        order,
+        props: NodeProps {
+            title,
+            text,
+            badge,
+            action_id,
+            secondary_action_id,
+            dir,
+            gap,
+            pad,
+            z_index,
+            split_ratio_bp,
+            selected: (bits & 1u8) != 0,
+            disabled: (bits & 2u8) != 0,
+            bold: (bits & 4u8) != 0,
+            dim: (bits & 8u8) != 0,
+            border: (bits & 16u8) != 0,
+            enter_motion,
+            pty_stream_id,
+            series,
+            lines,
+        },
+    }
+}
+
+pub fn encode_patch(patch: ScenePatch) -> Vec<u8> fails { WireError } {
+    let w = std.bytes.Writer.with_capacity(64 + patch.ops.len() * 48)
+    w.push_u64_le(patch.gen)
+    w.push_u32_le(patch.ops.len().to_u32())
+    for op in patch.ops {
+        match op {
+            .Create(node) => {
+                w.push_u8(1)
+                write_node(mut w, node)?
+            }
+            .Update(node) => {
+                w.push_u8(2)
+                write_node(mut w, node)?
+            }
+            .Remove(id) => {
+                w.push_u8(3)
+                w.push_u64_le(id.raw)
+            }
+            .Animate { id, preset, delay_ms } => {
+                w.push_u8(4)
+                w.push_u64_le(id.raw)
+                w.push_u8(preset.to_u8())
+                w.push_u16_le(delay_ms)
+            }
+        }
+    }
+    w.into_vec()
+}
+
+pub fn decode_patch(src: [u8]) -> ScenePatch fails { WireError } {
+    let r = std.bytes.Reader.new(src)
+    let gen = r.u64_le() ?? fail .Truncated
+    let count = r.u32_le() ?? fail .Truncated
+    if count > 65536 {
+        fail .FrameTooLarge
+    }
+    let ops = Vec.with_capacity<PatchOp>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let tag = r.u8() ?? fail .Truncated
+        match tag {
+            1 => {
+                let node = read_node(mut r)?
+                ops.push(.Create(move node))
+            }
+            2 => {
+                let node = read_node(mut r)?
+                ops.push(.Update(move node))
+            }
+            3 => {
+                let id = NodeId.new(r.u64_le() ?? fail .Truncated)
+                ops.push(.Remove(id))
+            }
+            4 => {
+                let id = NodeId.new(r.u64_le() ?? fail .Truncated)
+                let preset = MotionPreset.from_u8(r.u8() ?? fail .Truncated) ?? fail .InvalidTag
+                let delay_ms = r.u16_le() ?? fail .Truncated
+                ops.push(.Animate { id, preset, delay_ms })
+            }
+            _ => fail .InvalidTag
+        }
+    }
+    ScenePatch { gen, ops }
+}

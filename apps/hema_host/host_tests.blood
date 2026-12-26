@@ -1,0 +1,155 @@
+namespace hema.host
+
+test "hema-host renders full workbench + live vt PTY + spring modal across Wide desktop and Compact mobile" {
+    let b = hema.kernel.TreeBuilder.new()
+    let _ = b.open_container("split", .Split, hema.proto.NodeProps { dir: .Row, gap: 1 })
+    let _ = b.open_container("panel", .Box, hema.proto.NodeProps { title: "Controls", border: true, pad: 1, gap: 1 })
+    let _ = b.push_leaf("btn", .Button, hema.proto.NodeProps { text: "Run", action_id: .Some(hema.proto.ActionId.new(0)) })
+    let _ = b.push_leaf("inbox", .StatusInbox, hema.proto.NodeProps { title: "Inbox", lines: ["ok|build green", "run|canary 50%"] })
+    b.close_container()
+    let _ = b.open_container("main", .Box, hema.proto.NodeProps { dir: .Col, gap: 1 })
+    let _ = b.push_leaf("chart", .Canvas, hema.proto.NodeProps { title: "Latency", badge: "ms", series: [14u16, 22u16, 48u16, 19u16] })
+    let _ = b.push_leaf("diff", .DiffView, hema.proto.NodeProps { title: "app.blood", lines: ["@@ -1 +1 @@", "-old", "+new"] })
+    let _ = b.push_leaf("appr", .ApprovalCard, hema.proto.NodeProps {
+        title: "Deploy prod",
+        text: "kubectl rollout status",
+        badge: "HIGH",
+        action_id: .Some(hema.proto.ActionId.new(1)),
+        secondary_action_id: .Some(hema.proto.ActionId.new(2)),
+    })
+    let _ = b.push_leaf("term", .PtyPane, hema.proto.NodeProps { title: "Remote Shell", pty_stream_id: 1, border: true })
+    b.close_container()
+    b.close_container()
+    let _ = b.open_container("modal", .Layer, hema.proto.NodeProps { title: "Palette", z_index: 100, enter_motion: .Pop })
+    let _ = b.push_leaf("hint", .Text, hema.proto.NodeProps { text: "Jump to file..." })
+    b.close_container()
+    let tree = b.finish()
+
+    let patch = hema.kernel.diff_trees(hema.kernel.SceneTree.new(), tree, 1)
+    let wire = hema.proto.encode_frame(hema.proto.Frame {
+        channel: .Scene,
+        flags: hema.proto.FLAG_COMMIT,
+        stream_id: 0,
+        payload: hema.proto.encode_patch(patch)?,
+    }, true)?
+
+    let session = hema.host.core.HostSession.new()
+    let _ = session.apply_wire_frame(wire)?
+    session.feed_pty(1, std.bytes.of_str("\x1b[32mready>\x1b[0m ls\r\nCargo.toml workspace.blood\r\n"))
+    let _ = session.tick(1.0 / 60.0)
+
+    // Wide desktop GPU render
+    assert run_headless_probe(session)
+
+    // Compact mobile GPU render (drawer closed + drawer open)
+    session.viewport = hema.proto.ViewportProfile.mobile(44, 24, 390, 844)
+    assert run_headless_probe(session)
+    session.toggle_drawer()
+    assert run_headless_probe(session)
+}
+
+test "parse_host_args parses connect SSH target with ProxyJump, port, identity, and remote argv" {
+    let args: Vec<str> = [
+        "connect",
+        "ops@prod.internal",
+        "--port",
+        "2222",
+        "--jump",
+        "bastion.internal",
+        "--identity",
+        "/home/ops/.ssh/id_ed25519",
+        "--",
+        "hema_demo",
+        "--proto",
+    ]
+    match parse_host_args(args) {
+        .ConnectSsh { target, .. } => {
+            assert target.destination == "ops@prod.internal"
+            assert target.port == .Some(2222u16)
+            assert target.proxy_jump == .Some("bastion.internal")
+            assert target.identity_file == .Some("/home/ops/.ssh/id_ed25519")
+            assert target.remote_argv.len() == 2
+            assert target.remote_argv[0] == "hema_demo"
+            assert target.remote_argv[1] == "--proto"
+        }
+        _ => assert false
+    }
+
+    match parse_host_args(["--exec", "/tmp/hema_demo", "--proto"]) {
+        .ExecWindow { program, args } => {
+            assert program == "/tmp/hema_demo"
+            assert args.len() == 1 && args[0] == "--proto"
+        }
+        _ => assert false
+    }
+}
+
+test "PoolTasks pump_child_io_loop streams live frames bidirectionally over OS pipes into HostSession" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pty_frame = hema.proto.Frame {
+            channel: .Pty,
+            flags: 0,
+            stream_id: 1,
+            payload: std.bytes.of_str("\x1b[32mpump-ok\x1b[0m\r\n"),
+        }
+        let wire = hema.proto.encode_frame(pty_frame, false)?
+        let child = hema.transport.spawn_local("cat", [])?
+        let tx_ch = std.sync.Channel.new<Vec<u8>>(16)
+        let rx_ch = std.sync.Channel.new<hema.proto.Frame>(16)
+        let handoff = std.sync.Channel.new<std.sys.IoChild>(1)
+        let tx_sink = tx_ch.sink()
+
+        match handoff.try_send(move child) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => item.abort()
+            .Err(.Closed { item }) => item.abort()
+        }
+
+        let session = hema.host.core.HostSession.new()
+        let got = false
+
+        scope {
+            let io_task = fork {
+                let rxs = rx_ch.sink()
+                match handoff.try_recv() {
+                    .Ok(c) => {
+                        let _exit = try { pump_child_io_loop(move c, tx_ch, move rxs)? } catch {
+                            std.sys.IoError { .. } => std.sys.Exit.Unknown
+                        }
+                    }
+                    .Err(.Empty) | .Err(.Closed) => {
+                        std.sync.Sink.release(move rxs)
+                    }
+                }
+            }
+
+            let _ = tx_sink.try_send(move wire)
+            // Block directly on the channel event (zero sleeps, instant wake)
+            let recv_res: Option<hema.proto.Frame> = try { .Some(rx_ch.recv()?) } catch {
+                std.sync.ChannelClosed => .None
+            }
+            if recv_res is .Some(frame) {
+                let applied = try { session.apply_frame(frame)?; true } catch {
+                    hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => false
+                }
+                got = applied
+            }
+
+            std.sync.Sink.release(move tx_sink)
+            std.sync.Channel.close(tx_ch)
+            std.sync.Channel.close(rx_ch)
+            let _ = std.tasks.Task.join_ok(move io_task)
+        }
+
+        std.sync.Channel.close_drain(move handoff) { move c => c.abort() }
+        std.sync.Channel.release(move tx_ch)
+        std.sync.Channel.release(move rx_ch)
+        assert got
+
+        let styled = session.pty_styled_rows(1, 4)
+        assert styled.len() >= 1
+        assert styled[0].text.contains("pump-ok")
+        assert styled[0].fg_rgb == .Some(0x4ade80u32)
+        assert run_headless_probe(session)
+    }
+}

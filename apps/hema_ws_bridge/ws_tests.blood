@@ -1,0 +1,183 @@
+namespace hema.ws.bridge
+
+priv fn encode_ws_masked_frame(opcode: WsOpcode, payload: [u8], mask: [u8; 4]) -> Vec<u8> {
+    let len = payload.len()
+    let w = std.bytes.Writer.with_capacity(len + 14)
+    w.push_u8(0x80u8 | opcode.to_u8())
+    if len <= 125 {
+        w.push_u8(0x80u8 | len.to_u8())
+    } else if len <= 65535 {
+        w.push_u8(0x80u8 | 126u8)
+        w.push_u16_be(len.to_u16())
+    } else {
+        w.push_u8(0x80u8 | 127u8)
+        w.push_u64_be(len)
+    }
+    w.push_bytes(mask)
+    for i in 0..len {
+        w.push_u8(payload[i] ^ mask[i % 4])
+    }
+    w.into_vec()
+}
+
+test "RFC 6455 Sec-WebSocket-Accept matches official test vector" {
+    // Official RFC 6455 Section 1.3 vector
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "RFC 6455 masked & unmasked binary frames roundtrip cleanly across small and medium payloads" {
+    let payload_small = std.bytes.of_str("hematui-ws-binary")
+    let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let wire_masked = encode_ws_masked_frame(.Binary, payload_small, mask)
+    match decode_ws_frame(wire_masked) {
+        .Some((f, consumed)) => {
+            assert consumed == wire_masked.len()
+            assert f.fin
+            assert f.opcode == .Binary
+            assert f.payload == payload_small
+        }
+        .None => assert false
+    }
+
+    // 16-bit extended payload (> 125 bytes)
+    let big = std.bytes.Bytes.with_capacity(400)
+    for _ in 0..20u64 {
+        big.push_str("hematui-scene-delta!")
+    }
+    let big_vec = std.bytes.Bytes.into_vec(move big)
+    let wire_big = encode_ws_frame(.Binary, big_vec)
+    match decode_ws_frame(wire_big) {
+        .Some((f, consumed)) => {
+            assert consumed == wire_big.len()
+            assert f.payload == big_vec
+        }
+        .None => assert false
+    }
+}
+
+test "parse_http_request extracts path and Sec-WebSocket-Key" {
+    let raw = "GET /hema HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    match parse_http_request(std.bytes.of_str(raw)) {
+        .Some(req) => {
+            assert req.method == "GET"
+            assert req.path == "/hema"
+            assert req.ws_key == .Some("dGhlIHNhbXBsZSBub25jZQ==")
+        }
+        .None => assert false
+    }
+}
+
+test "live localhost TCP WebSocket upgrade exchanges binary HemaProto frame over real OS sockets" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let hema_in = hema.proto.Frame {
+            channel: .Control,
+            flags: 0,
+            stream_id: 0,
+            payload: hema.proto.encode_control(.Ping { seq: 777 }),
+        }
+        let hema_wire = hema.proto.encode_frame(hema_in, false)?
+        let done_ch = std.sync.Channel.new<bool>(1)
+        let port_ch = std.sync.Channel.new<u16>(1)
+        let server_received = false
+        let client_ok: Option<bool> = .None
+
+        scope {
+            let srv_task = fork {
+                let ps = port_ch.sink()
+                defer std.sync.Sink.release(move ps)
+                let ds = done_ch.sink()
+                defer std.sync.Sink.release(move ds)
+
+                let ok_srv = try {
+                    let s_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }
+                    let lfd = std.sys.Net.listen(s_addr, std.sys.ListenOptions {})?
+                    defer std.sys.Net.close_quiet(move lfd)
+                    let p = std.sys.Net.local_port(lfd)?
+                    let _ = ps.try_send(p)
+
+                    let cfd = std.sys.Net.accept(lfd)?
+                    defer std.sys.Net.close_quiet(move cfd)
+
+                    let req_buf = std.bytes.Bytes.with_capacity(1024)
+                    let _ = std.sys.Net.recv(cfd, mut req_buf)?
+                    match parse_http_request(req_buf.view_of()) {
+                        .Some(req) => match req.ws_key {
+                            .Some(k) => {
+                                let acc = ws_accept_key(k)
+                                let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acc}\r\n\r\n"
+                                std.sys.Net.send(cfd, std.bytes.of_str(resp))?
+                                let fbuf = std.bytes.Bytes.with_capacity(512)
+                                let _ = std.sys.Net.recv(cfd, mut fbuf)?
+                                match decode_ws_frame(fbuf.view_of()) {
+                                    .Some((wsf, _)) => {
+                                        let maybe_hf: Option<hema.proto.Frame> = try {
+                                            let (hf, _) = hema.proto.decode_frame(wsf.payload)?
+                                            .Some(move hf)
+                                        } catch {
+                                            hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => .None
+                                        }
+                                        match maybe_hf {
+                                            .Some(hf) => {
+                                                let echo_wire = try { hema.proto.encode_frame(hf, false)? } catch {
+                                                    hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => Vec.new<u8>()
+                                                }
+                                                std.sys.Net.send(cfd, encode_ws_frame(.Binary, echo_wire))?
+                                                let _ = ds.try_send(true)
+                                                true
+                                            }
+                                            .None => false
+                                        }
+                                    }
+                                    .None => false
+                                }
+                            }
+                            .None => false
+                        }
+                        .None => false
+                    }
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !ok_srv {
+                    let _ = ds.try_send(false)
+                }
+            }
+
+            let srv_port = try { port_ch.recv()? } catch { std.sync.ChannelClosed => 0u16 }
+            client_ok = try {
+                let c_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: srv_port }
+                let sock = std.sys.Net.connect(c_addr, .None)?
+                defer std.sys.Net.close_quiet(move sock)
+
+                let hs_req = "GET /hema HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                std.sys.Net.send(sock, std.bytes.of_str(hs_req))?
+                let hs_resp = std.bytes.Bytes.with_capacity(512)
+                let _ = std.sys.Net.recv(sock, mut hs_resp)?
+                let resp_txt = std.text.from_utf8_lossy(hs_resp.view_of())
+                let hs_ok = resp_txt.contains("101 Switching Protocols") && resp_txt.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+                let mask: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+                std.sys.Net.send(sock, encode_ws_masked_frame(.Binary, hema_wire, mask))?
+
+                let reply_buf = std.bytes.Bytes.with_capacity(512)
+                let _ = std.sys.Net.recv(sock, mut reply_buf)?
+                let body_ok = match decode_ws_frame(reply_buf.view_of()) {
+                    .Some((wsf, _)) => {
+                        let (decoded_hema, _) = hema.proto.decode_frame(wsf.payload)?
+                        decoded_hema == hema_in
+                    }
+                    .None => false
+                }
+                hs_ok && body_ok
+            }
+
+            server_received = try { done_ch.recv()? } catch { std.sync.ChannelClosed => false }
+            let _ = std.tasks.Task.join_ok(move srv_task)
+        }
+
+        std.sync.Channel.release(move done_ch)
+        std.sync.Channel.release(move port_ch)
+        assert client_ok == .Some(true)
+        assert server_received
+    }
+}

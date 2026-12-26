@@ -1,0 +1,195 @@
+namespace hema.kernel
+
+@derive(Eq, Show)
+pub struct GenSnapshot {
+    pub gen: u64,
+    pub tree: SceneTree,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ClientAttachment {
+    pub client_id: hema.proto.ClientId,
+    pub viewport: hema.proto.ViewportProfile,
+    pub last_acked_gen: u64,
+    pub is_primary_pty: bool,
+}
+
+/// Resumable, multi-client Scene-Graph SSP session manager.
+/// - Retains a bounded history of committed SceneTree generations for delta catch-up
+///   across mobile Wi-Fi/5G handoffs and SSH reconnects (`Control.Resume`).
+/// - Tracks independent per-client viewports so mobile peeks never resize desktop panes
+///   or hijack primary PTY `WinSize` control.
+pub struct SessionServer {
+    pub session_id: hema.proto.SessionId,
+    pub gen: u64,
+    pub current: SceneTree,
+    pub history_cap: u64,
+    pub history: Vec<GenSnapshot>,
+    pub clients: Vec<ClientAttachment>,
+}
+
+pub fn SessionServer.new(session_id: hema.proto.SessionId, history_cap: u64 = 16) -> SessionServer {
+    let cap = if history_cap == 0 { 1u64 } else { history_cap }
+    SessionServer {
+        session_id,
+        gen: 0,
+        current: SceneTree.new(),
+        history_cap: cap,
+        history: Vec.with_capacity<GenSnapshot>(cap),
+        clients: Vec.new<ClientAttachment>(),
+    }
+}
+
+/// Commits a new semantic SceneTree, advancing `gen` and returning the minimal delta patch.
+pub fn SessionServer.commit(mut s: SessionServer, move next: SceneTree) -> hema.proto.ScenePatch {
+    s.gen += 1
+    let patch = diff_trees(s.current, next, s.gen)
+    s.current = move next
+
+    if s.history.len() >= s.history_cap {
+        let trimmed = Vec.with_capacity<GenSnapshot>(s.history_cap)
+        for i in 1..s.history.len() {
+            trimmed.push(s.history[i].clone())
+        }
+        s.history = move trimmed
+    }
+    s.history.push(GenSnapshot {
+        gen: s.gen,
+        tree: s.current.clone(),
+    })
+    patch
+}
+
+priv fn SessionServer.find_client(s: SessionServer, id: hema.proto.ClientId) -> Option<u64> {
+    for i in 0..s.clients.len() {
+        if s.clients[i].client_id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn SessionServer.find_history(s: SessionServer, gen: u64) -> Option<u64> {
+    for i in 0..s.history.len() {
+        if s.history[i].gen == gen {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Attaches a new client or resumes a reconnecting client from `last_acked_gen`.
+/// Returns `(catch_up_patch, was_delta)`:
+/// - `was_delta == true` when `last_acked_gen` was served incrementally from history (or already current).
+/// - `was_delta == false` when a clean full-tree resync was emitted (new client or evicted history).
+pub fn SessionServer.attach_or_resume(
+    mut s: SessionServer,
+    client_id: hema.proto.ClientId,
+    last_acked_gen: u64,
+    viewport: hema.proto.ViewportProfile,
+) -> (hema.proto.ScenePatch, bool) {
+    match s.find_client(client_id) {
+        .Some(idx) => {
+            s.clients[idx].viewport = viewport
+            s.clients[idx].last_acked_gen = last_acked_gen
+        }
+        .None => {
+            // Only the very first attached client assumes primary PTY control;
+            // subsequent mobile/tablet peeks attach non-destructively.
+            let is_primary = s.clients.is_empty()
+            s.clients.push(ClientAttachment {
+                client_id,
+                viewport,
+                last_acked_gen,
+                is_primary_pty: is_primary,
+            })
+        }
+    }
+
+    if s.gen == 0 {
+        return (hema.proto.ScenePatch { gen: 0, ops: Vec.new<hema.proto.PatchOp>() }, true)
+    }
+    if last_acked_gen == s.gen {
+        return (hema.proto.ScenePatch { gen: s.gen, ops: Vec.new<hema.proto.PatchOp>() }, true)
+    }
+    if last_acked_gen > 0 && last_acked_gen < s.gen {
+        match s.find_history(last_acked_gen) {
+            .Some(hidx) => {
+                let patch = diff_trees(s.history[hidx].tree, s.current, s.gen)
+                return (patch, true)
+            }
+            .None => {}
+        }
+    }
+    (diff_trees(SceneTree.new(), s.current, s.gen), false)
+}
+
+pub fn SessionServer.ack_gen(mut s: SessionServer, client_id: hema.proto.ClientId, gen: u64) {
+    match s.find_client(client_id) {
+        .Some(idx) => {
+            if gen > s.clients[idx].last_acked_gen && gen <= s.gen {
+                s.clients[idx].last_acked_gen = gen
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Updates only `client_id`'s viewport without affecting any other attached client.
+pub fn SessionServer.update_viewport(
+    mut s: SessionServer,
+    client_id: hema.proto.ClientId,
+    viewport: hema.proto.ViewportProfile,
+) {
+    match s.find_client(client_id) {
+        .Some(idx) => {
+            s.clients[idx].viewport = viewport
+        }
+        .None => {}
+    }
+}
+
+/// Detaches a client and promotes a new primary PTY controller if needed (preferring Wide clients).
+pub fn SessionServer.detach(mut s: SessionServer, client_id: hema.proto.ClientId) {
+    let was_primary = match s.find_client(client_id) {
+        .Some(idx) => {
+            let p = s.clients[idx].is_primary_pty
+            let next = Vec.with_capacity<ClientAttachment>(s.clients.len() - 1)
+            for i in 0..s.clients.len() {
+                if i != idx {
+                    next.push(s.clients[i])
+                }
+            }
+            s.clients = move next
+            p
+        }
+        .None => false
+    }
+
+    if was_primary && !s.clients.is_empty() {
+        let best: u64 = 0
+        for i in 0..s.clients.len() {
+            if s.clients[i].viewport.class == .Wide {
+                best = i
+                break
+            }
+        }
+        s.clients[best].is_primary_pty = true
+    }
+}
+
+pub fn SessionServer.primary_pty_viewport(s: SessionServer) -> Option<hema.proto.ViewportProfile> {
+    for c in s.clients {
+        if c.is_primary_pty {
+            return .Some(c.viewport)
+        }
+    }
+    .None
+}
+
+pub fn SessionServer.client_viewport(s: SessionServer, id: hema.proto.ClientId) -> Option<hema.proto.ViewportProfile> {
+    match s.find_client(id) {
+        .Some(idx) => .Some(s.clients[idx].viewport)
+        .None => .None
+    }
+}

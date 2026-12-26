@@ -1,0 +1,132 @@
+namespace hema.app
+
+/// Resolved execution mode selected by zero-flag auto-negotiation or explicit overrides.
+@derive(Copy, Eq, Hash, Show)
+pub enum LaunchMode {
+    Proto,
+    ClassicInteractive,
+    Snapshot,
+}
+
+/// Pure, deterministic launch-mode resolver:
+/// 1. Explicit CLI flag (`--proto`, `--interactive` / `-i`, `--snapshot`) always wins.
+/// 2. `HEMA_MODE` env var (`proto`, `fallback`/`tui`, `snapshot`, `auto`) overrides auto-detection.
+/// 3. In `auto` mode:
+///    - Non-TTY stdio (e.g. spawned by `hema-host` over local pipe or `ssh -T`) -> `Proto`.
+///    - Interactive TTY: drives `hema.proto.HandshakeState` with the probed terminal reply;
+///      `RecvHemaAck` upgrades to `Proto`, while `DA1`/Kitty/Sixel/Timeout cleanly degrades to `ClassicInteractive`.
+pub fn resolve_launch_mode(
+    args: [str],
+    env_mode: Option<str>,
+    is_tty: bool,
+    probe_reply: Option<hema.proto.HandshakeEvent>,
+) -> (LaunchMode, hema.proto.HandshakeState) {
+    let hs = hema.proto.HandshakeState.new()
+
+    if args.len() > 0 {
+        if args[0] == "--proto" {
+            let hs1 = hs.step(.StartProbe) ?? hs
+            let hs2 = hs1.step(.RecvHemaAck) ?? hs1
+            return (.Proto, hs2)
+        }
+        if args[0] == "--interactive" || args[0] == "-i" {
+            let hs1 = hs.step(.StartProbe) ?? hs
+            let hs2 = hs1.step(.RecvDa1) ?? hs1
+            return (.ClassicInteractive, hs2)
+        }
+        if args[0] == "--snapshot" {
+            return (.Snapshot, hs)
+        }
+    }
+
+    match env_mode {
+        .Some(m) => {
+            if m == "proto" {
+                let hs1 = hs.step(.StartProbe) ?? hs
+                let hs2 = hs1.step(.RecvHemaAck) ?? hs1
+                return (.Proto, hs2)
+            }
+            if m == "fallback" || m == "tui" {
+                let hs1 = hs.step(.StartProbe) ?? hs
+                let hs2 = hs1.step(.RecvDa1) ?? hs1
+                return (.ClassicInteractive, hs2)
+            }
+            if m == "snapshot" {
+                return (.Snapshot, hs)
+            }
+        }
+        .None => {}
+    }
+
+    // Auto-negotiation: non-TTY pipe is assumed to be a framed HemaProto host (local or ssh -T)
+    if !is_tty {
+        let hs1 = hs.step(.StartProbe) ?? hs
+        let hs2 = hs1.step(.RecvHemaAck) ?? hs1
+        return (.Proto, hs2)
+    }
+
+    // Interactive TTY: transition handshake state machine on probe reply
+    let probing = hs.step(.StartProbe) ?? hs
+    match probe_reply {
+        .Some(.RecvHemaAck) => {
+            let active = probing.step(.RecvHemaAck) ?? probing
+            (.Proto, active)
+        }
+        .Some(.RecvKittyCap) => {
+            let k = probing.step(.RecvKittyCap) ?? probing
+            let fb = k.step(.RecvDa1) ?? k
+            (.ClassicInteractive, fb)
+        }
+        .Some(.RecvSixelCap) => {
+            let s = probing.step(.RecvSixelCap) ?? probing
+            let fb = s.step(.RecvDa1) ?? s
+            (.ClassicInteractive, fb)
+        }
+        .Some(.RecvDa1) => {
+            let fb = probing.step(.RecvDa1) ?? probing
+            (.ClassicInteractive, fb)
+        }
+        _ => {
+            let fb = probing.step(.Timeout) ?? probing
+            (.ClassicInteractive, fb)
+        }
+    }
+}
+
+/// Probes an attached TTY in-band with `HEMA_APC_PROBE` + `DA1` (120 ms max deadline).
+/// Returns `(is_tty, probe_reply)` and always restores the terminal cleanly before returning.
+pub fn probe_current_terminal() -> (bool, Option<hema.proto.HandshakeEvent>) needs {
+    std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup
+} {
+    let host = terminal.Host.open()
+    let tty = host.is_tty()
+    if !tty {
+        let _ = terminal.Host.close(move host)
+        return (false, .None)
+    }
+
+    let probe_sent = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(hema.transport.HEMA_APC_PROBE))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !probe_sent {
+        let _ = terminal.Host.close(move host)
+        return (true, .Some(.Timeout))
+    }
+
+    let reply_buf = std.bytes.Bytes.zeroed(256)
+    let deadline = host.now() + 120_000_000u64
+    let slice = reply_buf.slice_mut(0, 256)
+    let n = host.read(deadline, mut slice)
+    let _ = terminal.Host.close(move host)
+
+    if n > 0 {
+        let view = reply_buf.view_of()
+        let ev = hema.transport.parse_probe_reply(view[0..n.to_u64()])
+        (true, ev)
+    } else {
+        (true, .Some(.Timeout))
+    }
+}

@@ -1,0 +1,221 @@
+namespace hema.kernel
+
+/// Deterministic FNV-1a 64-bit hash to derive stable NodeIds from scoped string keys.
+pub fn hash_node_id(parent: Option<hema.proto.NodeId>, key: str) -> hema.proto.NodeId {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    let seeded = match parent {
+        .Some(p) => (h ^ p.raw).wrapping_mul(prime)
+        .None => h
+    }
+    let acc = seeded
+    let bytes = std.bytes.of_str(key)
+    for b in bytes {
+        acc = (acc ^ b.to_u64()).wrapping_mul(prime)
+    }
+    hema.proto.NodeId.new(if acc == 0 { 1u64 } else { acc })
+}
+
+/// Retained scene graph stored as a flat ordered list of SceneNodes + fast ID lookup map.
+@derive(Eq, Show)
+pub struct SceneTree {
+    pub nodes: Vec<hema.proto.SceneNode>,
+}
+
+pub fn SceneTree.new() -> SceneTree {
+    SceneTree { nodes: Vec.new<hema.proto.SceneNode>() }
+}
+
+pub fn SceneTree.clear(mut t: SceneTree) {
+    t.nodes.clear()
+}
+
+pub fn SceneTree.len(t: SceneTree) -> u64 {
+    t.nodes.len()
+}
+
+pub fn SceneTree.find_index(t: SceneTree, id: hema.proto.NodeId) -> Option<u64> {
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn SceneTree.get_cloned(t: SceneTree, id: hema.proto.NodeId) -> Option<hema.proto.SceneNode> {
+    match t.find_index(id) {
+        .Some(i) => .Some(t.nodes[i].clone())
+        .None => .None
+    }
+}
+
+pub fn SceneTree.children_of(t: SceneTree, parent: Option<hema.proto.NodeId>) -> Vec<hema.proto.SceneNode> {
+    let out = Vec.new<hema.proto.SceneNode>()
+    for n in t.nodes {
+        if n.parent == parent {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+/// Compute minimal ScenePatch transforming `old` into `next`.
+pub fn diff_trees(old: SceneTree, next: SceneTree, gen: u64) -> hema.proto.ScenePatch {
+    let ops = Vec.new<hema.proto.PatchOp>()
+
+    // 1. Removals: nodes present in old but absent in next
+    for prev in old.nodes {
+        if next.find_index(prev.id).is_none() {
+            ops.push(.Remove(prev.id))
+        }
+    }
+
+    // 2. Creations and updates
+    for cur in next.nodes {
+        match old.find_index(cur.id) {
+            .None => {
+                ops.push(.Create(cur.clone()))
+                if cur.props.enter_motion != .Instant {
+                    ops.push(.Animate {
+                        id: cur.id,
+                        preset: cur.props.enter_motion,
+                        delay_ms: 0,
+                    })
+                }
+            }
+            .Some(idx) => {
+                if old.nodes[idx] != cur {
+                    ops.push(.Update(cur.clone()))
+                }
+            }
+        }
+    }
+
+    hema.proto.ScenePatch { gen, ops }
+}
+
+/// Apply a ScenePatch in-place to a retained SceneTree.
+pub fn apply_patch(mut tree: SceneTree, patch: hema.proto.ScenePatch) {
+    for op in patch.ops {
+        match op {
+            .Remove(id) => {
+                match tree.find_index(id) {
+                    .Some(idx) => {
+                        let rebuilt = Vec.with_capacity<hema.proto.SceneNode>(tree.nodes.len() - 1)
+                        for i in 0..tree.nodes.len() {
+                            if i != idx {
+                                rebuilt.push(tree.nodes[i].clone())
+                            }
+                        }
+                        tree.nodes = move rebuilt
+                    }
+                    .None => {}
+                }
+            }
+            .Create(node) => {
+                match tree.find_index(node.id) {
+                    .Some(idx) => {
+                        tree.nodes[idx] = node.clone()
+                    }
+                    .None => {
+                        tree.nodes.push(node.clone())
+                    }
+                }
+            }
+            .Update(node) => {
+                match tree.find_index(node.id) {
+                    .Some(idx) => {
+                        tree.nodes[idx] = node.clone()
+                    }
+                    .None => {
+                        tree.nodes.push(node.clone())
+                    }
+                }
+            }
+            .Animate { .. } => {}
+        }
+    }
+}
+
+/// Scoped builder that records nodes into a SceneTree using a parent stack.
+pub struct TreeBuilder {
+    pub tree: SceneTree,
+    parent_stack: Vec<hema.proto.NodeId>,
+    child_counts: Vec<u32>,
+    root_count: u32,
+}
+
+pub fn TreeBuilder.new() -> TreeBuilder {
+    TreeBuilder {
+        tree: SceneTree.new(),
+        parent_stack: Vec.new<hema.proto.NodeId>(),
+        child_counts: Vec.new<u32>(),
+        root_count: 0,
+    }
+}
+
+pub fn TreeBuilder.current_parent(b: TreeBuilder) -> Option<hema.proto.NodeId> {
+    if b.parent_stack.is_empty() {
+        .None
+    } else {
+        .Some(b.parent_stack[b.parent_stack.len() - 1])
+    }
+}
+
+priv fn TreeBuilder.next_order(mut b: TreeBuilder) -> u32 {
+    if b.child_counts.is_empty() {
+        let ord = b.root_count
+        b.root_count += 1
+        ord
+    } else {
+        let last = b.child_counts.len() - 1
+        let ord = b.child_counts[last]
+        b.child_counts[last] = ord + 1
+        ord
+    }
+}
+
+pub fn TreeBuilder.push_leaf(
+    mut b: TreeBuilder,
+    key: str,
+    kind: hema.proto.NodeKind,
+    move props: hema.proto.NodeProps,
+) -> hema.proto.NodeId {
+    let parent = b.current_parent()
+    let id = hash_node_id(parent, key)
+    let order = b.next_order()
+    b.tree.nodes.push(hema.proto.SceneNode {
+        id,
+        kind,
+        parent,
+        order,
+        props,
+    })
+    id
+}
+
+pub fn TreeBuilder.open_container(
+    mut b: TreeBuilder,
+    key: str,
+    kind: hema.proto.NodeKind,
+    move props: hema.proto.NodeProps,
+) -> hema.proto.NodeId {
+    let id = b.push_leaf(key, kind, move props)
+    b.parent_stack.push(id)
+    b.child_counts.push(0)
+    id
+}
+
+pub fn TreeBuilder.close_container(mut b: TreeBuilder) {
+    if !b.parent_stack.is_empty() {
+        let _ = try { b.parent_stack.pop()? } catch { std.NotFound => hema.proto.NodeId.new(0) }
+    }
+    if !b.child_counts.is_empty() {
+        let _ = try { b.child_counts.pop()? } catch { std.NotFound => 0u32 }
+    }
+}
+
+pub fn TreeBuilder.finish(move b: TreeBuilder) -> SceneTree {
+    b.tree
+}

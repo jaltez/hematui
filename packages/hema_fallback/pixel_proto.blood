@@ -1,0 +1,131 @@
+namespace hema.fallback
+
+// Tier 1 (Kitty Graphics Protocol + tmux-safe U+10EEEE Unicode Placeholders) and
+// Tier 2 (DEC Sixel) pure encoders for offscreen Canvas/Media fallback over SSH.
+
+priv const B64_TABLE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn encode_base64(src: [u8]) -> str {
+    let tbl = std.bytes.of_str(B64_TABLE)
+    let out = std.bytes.Bytes.with_capacity(((src.len() + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < src.len() {
+        let b0 = src[i].to_u64()
+        let has1 = i + 1 < src.len()
+        let has2 = i + 2 < src.len()
+        let b1 = if has1 { src[i + 1].to_u64() } else { 0u64 }
+        let b2 = if has2 { src[i + 2].to_u64() } else { 0u64 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+
+        out.push_byte(tbl[(triple >> 18) & 63])
+        out.push_byte(tbl[(triple >> 12) & 63])
+        out.push_byte(if has1 { tbl[(triple >> 6) & 63] } else { '=' })
+        out.push_byte(if has2 { tbl[triple & 63] } else { '=' })
+        i += 3
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Encodes a Kitty Graphics Protocol RGB24 inline image upload with Unicode Placeholder
+/// placement (`U=1`), safe over SSH and inside `tmux` (`allow-passthrough on`).
+pub fn encode_kitty_rgb_upload(image_id: u32, width_px: u16, height_px: u16, cols: u16, rows: u16, rgb: [u8]) -> str {
+    let b64 = encode_base64(rgb)
+    "\x1b_Ga=T,f=24,t=d,q=2,U=1,i=${image_id},s=${width_px},v=${height_px},c=${cols},r=${rows};${b64}\x1b\\"
+}
+
+/// Emits a `tmux`-safe grid of Kitty Unicode Placeholders (`U+10EEEE`, UTF-8 `F4 8E BB AE`)
+/// colored with the 24-bit foreground `image_id` so `tmux` clips and scrolls the image
+/// like normal text while Kitty/Ghostty/iTerm2 paints the cached pixels.
+pub fn encode_kitty_placeholder_grid(image_id: u32, cols: u16, rows: u16) -> str {
+    let r = (image_id >> 16) & 255
+    let g = (image_id >> 8) & 255
+    let b = image_id & 255
+    let out = std.bytes.Bytes.with_capacity(cols.to_u64() * rows.to_u64() * 6 + 32)
+    out.push_str("\x1b[38;2;${r};${g};${b}m")
+    let placeholder_utf8: [u8; 4] = [0xF4u8, 0x8Eu8, 0xBBu8, 0xAEu8]
+    for row in 0..rows.to_u64() {
+        if row > 0 {
+            out.push_byte('\n')
+        }
+        for _ in 0..cols.to_u64() {
+            out.push_bytes(placeholder_utf8)
+        }
+    }
+    out.push_str("\x1b[39m")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Encodes a compact 6-pixel-tall DEC Sixel sparkline strip (Tier 2 fallback for
+/// Windows Terminal >= 1.22, foot, and Sixel-capable tmux).
+pub fn encode_sixel_sparkline(series: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64 + series.len() * 4)
+    // DCS q, color 0 = dark bg, color 1 = bright cyan/teal accent
+    out.push_str("\x1bPq#0;2;12;14;18#1;2;30;85;95#1")
+    let max_val: u16 = 1
+    for v in series {
+        if v > max_val {
+            max_val = v
+        }
+    }
+    for v in series {
+        let level = ((v.to_u64() * 6) / max_val.to_u64()).to_u8()
+        // Sixel bitmask: bit 0 is top pixel, bit 5 is bottom pixel. Fill from bottom up.
+        let mask: u8 = match level {
+            0 => 32u8
+            1 => 32u8
+            2 => 48u8
+            3 => 56u8
+            4 => 60u8
+            5 => 62u8
+            _ => 63u8
+        }
+        let ch = 63u8 + mask
+        // 3 pixels wide per sample
+        out.push_byte(ch)
+        out.push_byte(ch)
+        out.push_byte(ch)
+    }
+    out.push_str("\x1b\\")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Dispatches offscreen sparkline rendering to the highest negotiated terminal protocol:
+/// - Tier 1 (`.Kitty`): RGB24 Kitty Graphics upload + `tmux`-safe `U+10EEEE` placeholder grid
+/// - Tier 2 (`.Sixel`): DEC Sixel strip (Windows Terminal >= 1.22, foot)
+/// - Tier 3 (`.SubcellTui` / fallback): Unicode block-element sparkline (`▁▂▃▄▅▆▇█`)
+pub fn render_sparkline_for_tier(tier: hema.proto.RenderTier, image_id: u32, series: [u16]) -> str {
+    match tier {
+        .Kitty => {
+            let w_px: u16 = if series.is_empty() { 4u16 } else { (series.len() * 2).to_u16() }
+            let h_px: u16 = 8u16
+            let max_v: u16 = 1
+            for pt in series {
+                if pt > max_v { max_v = pt }
+            }
+            let rgb = Vec.with_capacity<u8>(w_px.to_u64() * h_px.to_u64() * 3)
+            for y in 0..h_px.to_u64() {
+                let row_from_bottom = h_px.to_u64() - 1 - y
+                for x in 0..w_px.to_u64() {
+                    let s_idx = x / 2
+                    let filled = if s_idx < series.len() {
+                        let bar_h = (series[s_idx].to_u64() * h_px.to_u64()) / max_v.to_u64()
+                        row_from_bottom <= bar_h
+                    } else {
+                        false
+                    }
+                    if filled {
+                        rgb.push(56u8); rgb.push(189u8); rgb.push(248u8)
+                    } else {
+                        rgb.push(15u8); rgb.push(23u8); rgb.push(42u8)
+                    }
+                }
+            }
+            let cols = if series.len() > 0 { series.len().to_u16() } else { 2u16 }
+            let up = encode_kitty_rgb_upload(image_id, w_px, h_px, cols, 1, rgb)
+            let grid = encode_kitty_placeholder_grid(image_id, cols, 1)
+            "${up}${grid}"
+        }
+        .Sixel => encode_sixel_sparkline(series)
+        .SubcellTui | .HemaProto | .Undecided => format_unicode_sparkline(series)
+    }
+}

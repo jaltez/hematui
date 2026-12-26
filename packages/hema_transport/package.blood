@@ -1,0 +1,11 @@
+Package {
+    name: "hema.transport"
+    version: "0.1.0"
+    caps: [.Stdio, .Process, .Clock]
+    deps: [
+        Dep { name: "hema.proto", caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

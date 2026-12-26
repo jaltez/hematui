@@ -1,0 +1,306 @@
+namespace hema.proto
+
+// --- Frame & Patch Codec Tests ---
+
+test "frame roundtrip uncompressed and lz4 compressed" {
+    let small = Frame {
+        channel: .Control,
+        flags: FLAG_COMMIT,
+        stream_id: 7,
+        payload: std.bytes.of_str("ping"),
+    }
+    let wire_small = encode_frame(small, true)?
+    let (dec_small, used_small) = decode_frame(wire_small)?
+    assert used_small == wire_small.len()
+    assert dec_small == small
+
+    // Repetitive payload triggers LZ4 compression
+    let big_bytes = std.bytes.Bytes.with_capacity(512)
+    for _ in 0..32u64 {
+        big_bytes.push_str("hematui-scene-delta-block-")
+    }
+    let big = Frame {
+        channel: .Scene,
+        flags: FLAG_COMMIT,
+        stream_id: 1,
+        payload: std.bytes.Bytes.into_vec(move big_bytes),
+    }
+    let wire_big = encode_frame(big, true)?
+    assert wire_big.len() < big.payload.len()
+    let (dec_big, used_big) = decode_frame(wire_big)?
+    assert used_big == wire_big.len()
+    assert dec_big == big
+
+    // Small UI delta payload benefits from static LZ4 external dictionary (FLAG_DICT_LZ4)
+    let ui_delta = Frame {
+        channel: .Scene,
+        flags: FLAG_COMMIT,
+        stream_id: 0,
+        payload: std.bytes.of_str("Command Palette Spring-animated overlay pkg/motion POP.enter Approve Reject Dismiss Remote Shell Status Inbox"),
+    }
+    let wire_dict = encode_frame(ui_delta, true)?
+    assert wire_dict.len() < ui_delta.payload.len()
+    assert (wire_dict[1] & FLAG_DICT_LZ4) != 0
+    let (dec_dict, used_dict) = decode_frame(wire_dict)?
+    assert used_dict == wire_dict.len()
+    assert dec_dict == ui_delta
+}
+
+test "frame rejects truncated and invalid channel" {
+    let too_short: Vec<u8> = [0u8, 0u8, 0u8]
+    let res1 = try decode_frame(too_short)
+    assert res1.is_err()
+
+    let bad_ch: Vec<u8> = [99u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let res2 = try decode_frame(bad_ch)
+    assert res2.is_err()
+}
+
+test "scene patch codec roundtrip" {
+    let ops: Vec<PatchOp> = [
+        .Create(SceneNode {
+            id: NodeId.new(1),
+            kind: .Box,
+            parent: .None,
+            order: 0,
+            props: NodeProps { title: "Root", dir: .Col, gap: 1, pad: 1, border: true },
+        }),
+        .Create(SceneNode {
+            id: NodeId.new(2),
+            kind: .Button,
+            parent: .Some(NodeId.new(1)),
+            order: 0,
+            props: NodeProps {
+                text: "Increment",
+                action_id: .Some(ActionId.new(42)),
+                bold: true,
+                enter_motion: .Pop,
+            },
+        }),
+        .Animate { id: NodeId.new(2), preset: .Pop, delay_ms: 15 },
+        .Remove(NodeId.new(99)),
+    ]
+    let patch = ScenePatch { gen: 7, ops }
+    let encoded = encode_patch(patch)?
+    let decoded = decode_patch(encoded)?
+    assert decoded == patch
+}
+
+test "input event codec roundtrip" {
+    let events: Vec<InputEvent> = [
+        .ClickAction(ActionId.new(7)),
+        .Key { code: 113, mods: 2 },
+        .Resize { cols: 120, rows: 40, px_w: 1440, px_h: 900 },
+        .SplitDragged { id: NodeId.new(55), ratio_bp: 4200 },
+        .Close,
+        .TextChanged { id: NodeId.new(99), text: "deploy canary" },
+    ]
+    for ev in events {
+        let enc = encode_input(ev)
+        let dec = decode_input(enc)?
+        assert dec == ev
+    }
+}
+
+test "control message codec roundtrip including Resume and ViewportProfile" {
+    let desktop = ViewportProfile.desktop(140, 42, 1440, 900)
+    let mobile = ViewportProfile.mobile(44, 24, 390, 844)
+    let msgs: [ControlMsg; 9] = [
+        .Hello { protocol_version: PROTOCOL_VERSION, client_id: ClientId.new(1), viewport: desktop },
+        .Resume { session_id: SessionId.new(4242), client_id: ClientId.new(2), last_acked_gen: 7, viewport: mobile },
+        .ResumeAck { session_id: SessionId.new(4242), current_gen: 11, was_delta: true },
+        .AckGen { client_id: ClientId.new(2), gen: 11 },
+        .ViewportChanged { client_id: ClientId.new(2), viewport: mobile },
+        .WindowUpdate { channel: .Pty, stream_id: 1, credits: 8 },
+        .Ping { seq: 99 },
+        .Pong { seq: 99 },
+        .Shutdown { code: 0 },
+    ]
+    for m in msgs {
+        let enc = encode_control(m)
+        let dec = decode_control(enc)?
+        assert dec == m
+    }
+}
+
+test "patch codec roundtrips Canvas series, DiffView lines, and ApprovalCard dual actions" {
+    let ops: Vec<PatchOp> = [
+        .Create(SceneNode {
+            id: NodeId.new(10),
+            kind: .Canvas,
+            parent: .None,
+            order: 0,
+            props: NodeProps { title: "Latency ms", series: [12u16, 18u16, 45u16, 22u16, 15u16] },
+        }),
+        .Create(SceneNode {
+            id: NodeId.new(11),
+            kind: .DiffView,
+            parent: .None,
+            order: 1,
+            props: NodeProps {
+                title: "packages/hema_proto/frame.blood",
+                lines: ["@@ -12,3 +12,4 @@", " let flags = 0", "-old_line", "+new_line"],
+            },
+        }),
+        .Create(SceneNode {
+            id: NodeId.new(12),
+            kind: .ApprovalCard,
+            parent: .None,
+            order: 2,
+            props: NodeProps {
+                title: "Deploy to staging",
+                text: "kubectl apply -f k8s/staging.yaml",
+                badge: "MED",
+                action_id: .Some(ActionId.new(10)),
+                secondary_action_id: .Some(ActionId.new(11)),
+            },
+        }),
+    ]
+    let patch = ScenePatch { gen: 3, ops }
+    let dec = decode_patch(encode_patch(patch)?)?
+    assert dec == patch
+}
+
+test "property: arbitrary frames roundtrip cleanly" {
+    verify.property(seed: 1337, trials: 120) { mut t =>
+        let ch_idx = t.pick(5).to_u8()
+        let channel = Channel.from_u8(ch_idx) ?? .Control
+        let stream_id = t.pick(1024).to_u16()
+        let len = t.pick(160)
+        let payload = Vec.with_capacity<u8>(len)
+        for _ in 0..len {
+            payload.push(t.pick(256).to_u8())
+        }
+        let compress = t.pick(2) == 1
+        let frame = Frame { channel, flags: FLAG_COMMIT, stream_id, payload }
+        let ok = try {
+            let wire = encode_frame(frame, compress)?
+            let (dec, consumed) = decode_frame(wire)?
+            consumed == wire.len() && dec == frame
+        } catch {
+            WireError.Truncated | WireError.InvalidChannel | WireError.FrameTooLarge | WireError.DecompressLimit | WireError.CodecError | WireError.InvalidTag => false
+        }
+        ok
+    }
+}
+
+// --- Exhaustive Model Checking: Handshake ---
+
+@derive(Copy)
+struct HandshakeModel {}
+
+impl verify.Model<HandshakeState, HandshakeEvent> for HandshakeModel {
+    fn init(_m: HandshakeModel, mut out: Vec<HandshakeState>) {
+        out.push(HandshakeState.new())
+    }
+
+    fn actions(_m: HandshakeModel, s: HandshakeState, mut out: Vec<HandshakeEvent>) {
+        let candidates: [HandshakeEvent; 8] = [
+            .StartProbe,
+            .RecvHemaAck,
+            .RecvKittyCap,
+            .RecvSixelCap,
+            .RecvDa1,
+            .Timeout,
+            .SendBinaryFrame,
+            .Close,
+        ]
+        for ev in candidates {
+            if s.step(ev).is_some() {
+                out.push(ev)
+            }
+        }
+    }
+
+    fn step(_m: HandshakeModel, s: HandshakeState, a: HandshakeEvent) -> Option<HandshakeState> {
+        s.step(a)
+    }
+
+    fn check(_m: HandshakeModel, s: HandshakeState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Binary frames can NEVER have been emitted unless HemaProto was negotiated
+        if s.binary_emitted && s.tier != .HemaProto {
+            broken.push(verify.FailureId.invariant("handshake", .Custom("binary_leaked_to_non_hema_terminal")))
+        }
+        // Invariant 2: Closed phase must always restore TTY out of raw mode
+        if s.phase == .Closed && s.tty_raw {
+            broken.push(verify.FailureId.invariant("handshake", .Custom("tty_not_restored_on_close")))
+        }
+        // Invariant 3: FallbackActive must never claim HemaProto or Undecided
+        if s.phase == .FallbackActive && (s.tier == .HemaProto || s.tier == .Undecided) {
+            broken.push(verify.FailureId.invariant("handshake", .Custom("invalid_fallback_tier")))
+        }
+    }
+}
+
+impl verify.Named<HandshakeEvent> for HandshakeModel {
+    fn action_name(_m: HandshakeModel, a: HandshakeEvent) -> str {
+        std.text.show(a)
+    }
+}
+
+test "verify: handshake protocol invariants hold in all reachable states" {
+    let sp = verify.spec<HandshakeModel, HandshakeState, HandshakeEvent>(HandshakeModel {})
+    let _ = sp.explore(verify.ExploreOptions { name: "handshake_safety", deadlock: false })
+}
+
+// --- Exhaustive Model Checking: Multiplexer ---
+
+@derive(Copy)
+struct MuxModel {
+    max_queue: u8,
+    max_credits: u8,
+}
+
+impl verify.Model<MuxState, MuxAction> for MuxModel {
+    fn init(m: MuxModel, mut out: Vec<MuxState>) {
+        out.push(MuxState.new(m.max_queue, m.max_credits))
+    }
+
+    fn actions(_m: MuxModel, s: MuxState, mut out: Vec<MuxAction>) {
+        let candidates: [MuxAction; 8] = [
+            .Enqueue(.Control),
+            .Enqueue(.Input),
+            .Enqueue(.Scene),
+            .Enqueue(.Pty),
+            .Enqueue(.Assets),
+            .GrantPtyCredit,
+            .GrantAssetCredit,
+            .SendNext,
+        ]
+        for a in candidates {
+            if s.step(a).is_some() {
+                out.push(a)
+            }
+        }
+    }
+
+    fn step(_m: MuxModel, s: MuxState, a: MuxAction) -> Option<MuxState> {
+        s.step(a)
+    }
+
+    fn check(m: MuxModel, s: MuxState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Credits never exceed configured cap
+        if s.pty_credits > m.max_credits || s.asset_credits > m.max_credits {
+            broken.push(verify.FailureId.invariant("mux", .Custom("credit_overflow")))
+        }
+        // Invariant 2: Control/Input/Scene are ALWAYS schedulable regardless of PTY credit exhaustion
+        if (s.control_queued > 0 || s.input_queued > 0 || s.scene_queued > 0) && s.next_channel().is_none() {
+            broken.push(verify.FailureId.invariant("mux", .Custom("high_priority_starved")))
+        }
+        // Invariant 3: Priority ordering — if Control is queued, next_channel MUST be Control
+        if s.control_queued > 0 && s.next_channel() != .Some(.Control) {
+            broken.push(verify.FailureId.invariant("mux", .Custom("control_priority_violated")))
+        }
+    }
+}
+
+impl verify.Named<MuxAction> for MuxModel {
+    fn action_name(_m: MuxModel, a: MuxAction) -> str {
+        std.text.show(a)
+    }
+}
+
+test "verify: multiplexer credit and priority invariants hold exhaustively" {
+    let sp = verify.spec<MuxModel, MuxState, MuxAction>(MuxModel { max_queue: 2, max_credits: 2 })
+    let _ = sp.explore(verify.ExploreOptions { name: "mux_safety", deadlock: false })
+}
