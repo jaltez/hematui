@@ -1,0 +1,181 @@
+namespace hema.app
+
+/// What the OS shell has to do after `ProtoRuntime.ingest` handled one client frame.
+@derive(Eq, Show)
+pub struct IngestResult {
+    /// Wire frames to write to the host right away (`Control` / `Scene`, never `Pty` / `Assets`).
+    pub outputs: Vec<Vec<u8>>,
+    /// Keystrokes addressed to the live shell (`Channel.Pty` from the client on the PTY stream).
+    pub pty_input: Option<(u16, Vec<u8>)>,
+    /// New `(rows, cols)` the primary controller's viewport asks for, only when it changed.
+    pub pty_resize: Option<(u16, u16)>,
+}
+
+/// Frames of shell output the runtime holds while Pty credits are exhausted.
+pub const PTY_BACKLOG_CAP: u64 = 16
+
+/// Pure scheduling core of the live HemaProto server loop: no I/O, tasks or clock.
+///
+/// The OS shell (`serve_proto_with_live_pty_assets`) only moves bytes: it feeds decoded
+/// client frames to `ingest`, shell output frames to `push_pty`, and writes whatever
+/// `outputs` / `drain` return. Everything that decides *what goes out when* lives here, so
+/// the credit/priority pacing can be driven deterministically in tests
+/// (`runtime_tests.blood`) instead of against real pipes and PTYs.
+pub struct ProtoRuntime<S, Msg> {
+    pub srv: AppServer<S, Msg>,
+    pub mux: hema.proto.MuxState,
+    pty_backlog: Vec<hema.proto.Frame>,
+    assets_backlog: Vec<Vec<u8>>,
+    /// PTY stream the live shell owns; client `Channel.Pty` frames on it are keystrokes.
+    pub pty_stream_id: u16,
+    /// Size last applied to the shell (or its spawn size), to detect resize requests.
+    pub pty_rows: u16,
+    pub pty_cols: u16,
+    /// Set when the host closed its side of the pipe; the loop ends after the current batch.
+    pub input_closed: bool,
+}
+
+/// Builds the runtime, registers `assets` and emits the Gen 1 scene (returned separately so
+/// the shell can write it before spawning anything).
+pub fn ProtoRuntime.new<S, Msg: std.Storable>(
+    move initial: S,
+    move assets: Vec<RegisteredAsset>,
+    pty_stream_id: u16,
+    pty_rows: u16,
+    pty_cols: u16,
+    max_queue: u8,
+    max_credits: u8,
+    draw: |S, mut hema.kit.View<Msg>| -> () from { draw },
+) -> (ProtoRuntime<S, Msg>, Vec<u8>) fails { hema.proto.WireError } {
+    let srv = AppServer.new<S, Msg>(move initial)
+    srv.assets = move assets
+    let first = srv.emit_delta(draw)?
+    (
+        ProtoRuntime {
+            srv,
+            mux: hema.proto.MuxState.new(max_queue, max_credits),
+            pty_backlog: Vec.new<hema.proto.Frame>(),
+            assets_backlog: Vec.new<Vec<u8>>(),
+            pty_stream_id,
+            pty_rows,
+            pty_cols,
+            input_closed: false,
+        },
+        first,
+    )
+}
+
+pub fn ProtoRuntime.finished<S, Msg>(rt: ProtoRuntime<S, Msg>) -> bool {
+    rt.srv.closed || rt.input_closed
+}
+
+/// Handles one decoded client frame. `Channel.Pty` frames for the live stream become
+/// `pty_input`; everything else goes through `AppServer.handle_frame`, with `WindowUpdate`
+/// grants applied to the mux first. `Assets` responses are held for `drain`, never returned here.
+pub fn ProtoRuntime.ingest<S, Msg: std.Clone + std.Storable>(
+    mut rt: ProtoRuntime<S, Msg>,
+    frame: hema.proto.Frame,
+    draw: |S, mut hema.kit.View<Msg>| -> () from { draw },
+    update: |mut S, move Msg| -> AppAction,
+) -> IngestResult fails { hema.proto.WireError } {
+    let res = IngestResult {
+        outputs: Vec.new<Vec<u8>>(),
+        pty_input: .None,
+        pty_resize: .None,
+    }
+    if frame.channel == .Pty && frame.stream_id == rt.pty_stream_id {
+        res.pty_input = .Some((rt.pty_stream_id, frame.payload.clone()))
+        return res
+    }
+    if frame.channel == .Control {
+        let maybe_ctrl: Option<hema.proto.ControlMsg> = try { .Some(hema.proto.decode_control(frame.payload)?) } catch {
+            hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => .None
+        }
+        if maybe_ctrl is .Some(.WindowUpdate { channel, credits, .. }) {
+            for _ in 0..credits.to_u64() {
+                rt.mux = match channel {
+                    .Pty => rt.mux.step(.GrantPtyCredit) ?? rt.mux
+                    .Assets => rt.mux.step(.GrantAssetCredit) ?? rt.mux
+                    _ => rt.mux
+                }
+            }
+        }
+    }
+    let out_frames = rt.srv.handle_frame(frame, draw, update)?
+    for wire in move out_frames {
+        // Frame header byte 0 is the channel: `Assets` is credit-paced by `drain`.
+        if !wire.is_empty() && wire[0] == hema.proto.Channel.Assets.to_u8() {
+            rt.assets_backlog.push(move wire)
+        } else {
+            res.outputs.push(move wire)
+        }
+    }
+    // Only the primary controller's viewport resizes the shell.
+    match rt.srv.session.primary_pty_viewport() {
+        .Some(vp) => {
+            if vp.rows > 0 && vp.cols > 0 && (vp.rows != rt.pty_rows || vp.cols != rt.pty_cols) {
+                res.pty_resize = .Some((vp.rows, vp.cols))
+            }
+        }
+        .None => {}
+    }
+    res
+}
+
+/// The shell applied a resize: remember it so the same size is not requested again.
+pub fn ProtoRuntime.note_pty_resized<S, Msg>(mut rt: ProtoRuntime<S, Msg>, rows: u16, cols: u16) {
+    rt.pty_rows = rows
+    rt.pty_cols = cols
+}
+
+/// Queues one frame of shell output (dropped past `PTY_BACKLOG_CAP`, like a noisy pane would be).
+pub fn ProtoRuntime.push_pty<S, Msg>(mut rt: ProtoRuntime<S, Msg>, move frame: hema.proto.Frame) {
+    if rt.pty_backlog.len() < PTY_BACKLOG_CAP {
+        rt.pty_backlog.push(move frame)
+    }
+}
+
+/// Marks the host's input pipe closed.
+pub fn ProtoRuntime.close_input<S, Msg>(mut rt: ProtoRuntime<S, Msg>) {
+    rt.input_closed = true
+}
+
+/// Credit-paced sends for one loop iteration: Pty first, then Assets (lowest priority). A
+/// starved channel gets one fair refill per iteration, so legacy hosts that never send
+/// `WindowUpdate` still make progress at one frame per iteration.
+pub fn ProtoRuntime.drain<S, Msg>(mut rt: ProtoRuntime<S, Msg>) -> Vec<Vec<u8>> fails { hema.proto.WireError } {
+    let out = Vec.new<Vec<u8>>()
+    if !rt.pty_backlog.is_empty() {
+        if rt.mux.pty_credits == 0 {
+            rt.mux = rt.mux.step(.GrantPtyCredit) ?? rt.mux
+        }
+        let remaining = Vec.new<hema.proto.Frame>()
+        for pf in move std.mem.take(mut rt.pty_backlog) {
+            if rt.mux.pty_credits > 0 {
+                rt.mux = rt.mux.step(.Enqueue(.Pty)) ?? rt.mux
+                rt.mux = rt.mux.step(.SendNext) ?? rt.mux
+                out.push(hema.proto.encode_frame(pf, false)?)
+            } else {
+                remaining.push(move pf)
+            }
+        }
+        rt.pty_backlog = move remaining
+    }
+    if !rt.assets_backlog.is_empty() {
+        if rt.mux.asset_credits == 0 {
+            rt.mux = rt.mux.step(.GrantAssetCredit) ?? rt.mux
+        }
+        let remaining = Vec.new<Vec<u8>>()
+        for w in move std.mem.take(mut rt.assets_backlog) {
+            if rt.mux.asset_credits > 0 {
+                rt.mux = rt.mux.step(.Enqueue(.Assets)) ?? rt.mux
+                rt.mux = rt.mux.step(.SendNext) ?? rt.mux
+                out.push(move w)
+            } else {
+                remaining.push(move w)
+            }
+        }
+        rt.assets_backlog = move remaining
+    }
+    out
+}

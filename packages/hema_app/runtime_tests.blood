@@ -1,0 +1,166 @@
+namespace hema.app
+
+priv fn runtime_test_frame(channel: hema.proto.Channel, stream_id: u16, move payload: Vec<u8>) -> hema.proto.Frame {
+    hema.proto.Frame {
+        channel,
+        flags: 0,
+        stream_id,
+        payload,
+    }
+}
+
+/// Drives the production `ProtoRuntime` core with a taped script of client frames, shell
+/// output and credit grants — the same scheduling the OS shell performs, minus pipes, PTYs
+/// and clocks — and checks the pacing invariants after every iteration.
+test "deterministic: ProtoRuntime paces Pty/Assets by credits, keeps Control/Scene immediate, and resizes the shell only from the primary viewport" {
+    verify.property(seed: 777, trials: 150) { mut t =>
+        let n = hema.proto.MAX_ASSET_CHUNK_BYTES.to_u64() + 5
+        let asset_data = Vec.with_capacity<u8>(n)
+        for i in 0..n {
+            asset_data.push((i % 256).to_u8())
+        }
+        let assets = Vec.new<RegisteredAsset>()
+        assets.push(RegisteredAsset { id: "big", mime: .Png, data: asset_data })
+        let (rt, first) = ProtoRuntime.new<CounterState, CounterMsg>(CounterState {}, assets, 1, 24, 80, 2, 3, draw_counter)?
+        // Gen 1 is the first thing on the wire, before any host frame is read.
+        assert first[0] == hema.proto.Channel.Scene.to_u8()
+
+        // The first host to attach becomes the primary PTY controller: its viewport resizes
+        // the shell once; repeating the same size asks for nothing.
+        let hello = runtime_test_frame(.Control, 0, hema.proto.encode_control(.Hello {
+            protocol_version: hema.proto.PROTOCOL_VERSION,
+            client_id: hema.proto.ClientId.new(1),
+            viewport: hema.proto.ViewportProfile.desktop(140, 50, 1400, 900),
+        })?)
+        let r1 = rt.ingest(hello.clone(), draw_counter, update_counter)?
+        assert r1.pty_resize == .Some((50, 140))
+        assert r1.outputs.len() == 2
+        rt.note_pty_resized(50, 140)
+        let r1b = rt.ingest(hello, draw_counter, update_counter)?
+        assert r1b.pty_resize == .None
+
+        let ok = true
+        let iterations: u64 = 0
+        let pty_pushed: u64 = 0
+        let pty_sent: u64 = 0
+        let pty_granted: u64 = 0
+        let assets_sent: u64 = 0
+        let assets_requested = false
+        let clicks: u64 = 0
+        let pings: u64 = 0
+        let mobile_hellos: u64 = 0
+        let scene_out: u64 = 0
+        let control_out: u64 = 0
+        let keys_to_shell: u64 = 0
+
+        for _ in 0..120u64 {
+            iterations += 1
+            match t.pick(8) {
+                0 => {
+                    let c = t.pick(4)
+                    let r = rt.ingest(runtime_test_frame(.Control, 0, hema.proto.encode_control(.WindowUpdate {
+                        channel: .Pty,
+                        stream_id: 1,
+                        credits: c.to_u16(),
+                    })?), draw_counter, update_counter)?
+                    pty_granted += c
+                    if !r.outputs.is_empty() || r.pty_input.is_some() || r.pty_resize.is_some() {
+                        ok = false
+                    }
+                }
+                1 => {
+                    // A UI click is answered with its Scene delta right here, never queued.
+                    let r = rt.ingest(runtime_test_frame(.Input, 0, hema.proto.encode_input(.ClickAction(hema.proto.ActionId.new(0)))), draw_counter, update_counter)?
+                    for w in r.outputs {
+                        if w[0] != hema.proto.Channel.Scene.to_u8() {
+                            ok = false
+                        }
+                        scene_out += 1
+                    }
+                    clicks += 1
+                }
+                2 => {
+                    let r = rt.ingest(runtime_test_frame(.Control, 0, hema.proto.encode_control(.Ping { seq: pings })?), draw_counter, update_counter)?
+                    if r.outputs.len() != 1 || r.outputs[0][0] != hema.proto.Channel.Control.to_u8() {
+                        ok = false
+                    }
+                    control_out += 1
+                    pings += 1
+                }
+                3 => {
+                    // Keystrokes on the PTY stream go to the shell, not to the host.
+                    let r = rt.ingest(runtime_test_frame(.Pty, 1, std.slice.to_vec(std.bytes.of_str("ls\n"))), draw_counter, update_counter)?
+                    match r.pty_input {
+                        .Some((sid, bytes)) => {
+                            if sid != 1 || bytes != std.slice.to_vec(std.bytes.of_str("ls\n")) || !r.outputs.is_empty() {
+                                ok = false
+                            }
+                            keys_to_shell += 1
+                        }
+                        .None => ok = false
+                    }
+                }
+                4 => {
+                    let len = 8 + t.pick(64)
+                    let payload = Vec.with_capacity<u8>(len)
+                    for _ in 0..len {
+                        payload.push(t.pick(256).to_u8())
+                    }
+                    rt.push_pty(runtime_test_frame(.Pty, 1, payload))
+                    pty_pushed += 1
+                }
+                5 => {
+                    // A second (mobile) client attaches without touching the shell size.
+                    let r = rt.ingest(runtime_test_frame(.Control, 0, hema.proto.encode_control(.Hello {
+                        protocol_version: hema.proto.PROTOCOL_VERSION,
+                        client_id: hema.proto.ClientId.new(2),
+                        viewport: hema.proto.ViewportProfile.mobile(44, 24, 390, 844),
+                    })?), draw_counter, update_counter)?
+                    if r.pty_resize.is_some() {
+                        ok = false
+                    }
+                    mobile_hellos += 1
+                    scene_out += 1
+                    control_out += 1
+                }
+                _ => {
+                    // The media pull is answered on `Assets`, which is never returned inline.
+                    if !assets_requested {
+                        let r = rt.ingest(runtime_test_frame(.Control, 0, hema.proto.encode_control(.AssetRequest { asset_id: "big" })?), draw_counter, update_counter)?
+                        if !r.outputs.is_empty() {
+                            ok = false
+                        }
+                        assets_requested = true
+                    }
+                }
+            }
+
+            for w in rt.drain()? {
+                match w[0] {
+                    b if b == hema.proto.Channel.Pty.to_u8() => pty_sent += 1
+                    b if b == hema.proto.Channel.Assets.to_u8() => assets_sent += 1
+                    _ => ok = false
+                }
+            }
+            // Credit pacing: at most the initial credits, the grants, and one fair refill per
+            // iteration; nothing the shell never produced; the asset is two chunks at most.
+            if pty_sent > 3 + pty_granted + iterations || pty_sent > pty_pushed {
+                ok = false
+            }
+            if assets_sent > 2 || assets_sent > 1 + iterations {
+                ok = false
+            }
+            if rt.finished() {
+                ok = false
+            }
+        }
+
+        let invariants = ok && pty_sent >= 1 && assets_requested && assets_sent == 2 && clicks >= 1 && pings >= 1
+            && scene_out == clicks + mobile_hellos && control_out == pings + mobile_hellos
+            && rt.srv.state.value == clicks
+
+        // The loop ends on the host's Shutdown.
+        let _ = rt.ingest(runtime_test_frame(.Control, 0, hema.proto.encode_control(.Shutdown { code: 0 })?), draw_counter, update_counter)?
+        invariants && rt.finished()
+    }
+}

@@ -111,7 +111,7 @@ This runs (CI executes exactly the same script on `ubuntu-24.04`):
 0. `blood pkg fetch` — verifies dependency provenance receipts for `package.lock` (required on any fresh machine)
 1. `blood check` across all 13 workspace packages (8 `packages/` + 5 `apps/`)
 2. `blood lint` (0 findings gate)
-3. `blood test` — 48 tests: unit tests, `std.Tape` property fuzzing, 3 exhaustive `pkg/verify` finite-state proofs, a 200-trial deterministic discrete-event network simulation (`hema_transport/sim_tests.blood`: 50–250 ms RTT, MTU fragmentation, PTY flood, SSH drop → `Control.Resume`), live OS pipes, live OS PTY, live TCP WebSocket, headless `pkg/ui` GPU renders, and `pkg/ui/web` 12-plane WASM surface tests
+3. `blood test` — 51 tests: unit tests, `std.Tape` property fuzzing, 3 exhaustive `pkg/verify` finite-state proofs, a 200-trial deterministic discrete-event network simulation (`hema_transport/sim_tests.blood`: 50–250 ms RTT, MTU fragmentation, PTY flood, SSH drop → `Control.Resume`), live OS pipes, live OS PTY, live TCP WebSocket, headless `pkg/ui` GPU renders, and `pkg/ui/web` 12-plane WASM surface tests
 4. Native builds (`hema_demo`, `hema_ops`, `hema_host` and `hema_ws_bridge`)
 5. **Live two-process E2E IPC + PTY probe**: `hema_host --exec-probe hema_demo --proto`, plus a `hema_ops` console snapshot
 6. Headless GPU compositor probe on both `Wide` desktop and `Compact` mobile viewports
@@ -151,6 +151,6 @@ scripts/build-pwa.sh
 | Live two-process E2E IPC (`hema_host --exec-probe` ↔ `hema_demo --proto` + live `pkg/pty` → `pkg/vt`) | **Pass** (`gen=3`, `nodes=16`, `live_pty_echo=true`, `exited_zero=true`) |
 | Live V8/Node E2E (`hema_host_web.wasm` ↔ `hema_ws_bridge` ↔ `hema_demo --proto` + reconnect) | **Pass** (`quads=18`, `runs=16`, `controls=8`, `gen=2`, `resume=ok`) |
 | `hema_host_web.wasm` (`wasm32-unknown-unknown --emit cdylib --release`, full `hema.proto` + `pkg/lz4` + `pkg/vt` + `pkg/motion` + `pkg/ui/web`) | **1,802,012 B raw / 646,007 B gzipped** (CI, Clang 18; `gzip -c` default level) |
-| Workspace test suite (`blood test`) | **48 / 48 passed**, **0 lint findings** |
+| Workspace test suite (`blood test`) | **51 / 51 passed**, **0 lint findings** |
 
 The wire sizes and the spring settle time are byte-for-byte identical on Clang 18 (CI) and Clang 20; the WASM size shifts by a few KB with the Clang version.

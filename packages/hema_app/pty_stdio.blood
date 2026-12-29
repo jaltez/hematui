@@ -44,9 +44,16 @@ pub fn serve_proto_with_live_pty_assets<S, Msg: std.Clone + std.Storable>(
 ) needs {
     std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc
 } fails { std.sys.IoError, hema.proto.WireError } {
-    let srv = AppServer.new<S, Msg>(move initial)
-    srv.assets = move assets
-    let first = srv.emit_delta(draw)?
+    let (rt, first) = ProtoRuntime.new<S, Msg>(
+        move initial,
+        move assets,
+        pty_cfg.stream_id,
+        pty_cfg.rows,
+        pty_cfg.cols,
+        16,
+        16,
+        draw,
+    )?
     std.sys.Stdio.write_out(first)?
 
     let bridge = hema.pty.PtyBridge.spawn(
@@ -58,8 +65,6 @@ pub fn serve_proto_with_live_pty_assets<S, Msg: std.Clone + std.Storable>(
     )?
 
     let in_ch = std.sync.Channel.new<hema.proto.Frame>(64)
-    let last_pty_rows = pty_cfg.rows
-    let last_pty_cols = pty_cfg.cols
 
     let run_ok: Option<bool> = .None
     scope {
@@ -93,126 +98,53 @@ pub fn serve_proto_with_live_pty_assets<S, Msg: std.Clone + std.Storable>(
             }
         }
 
+        // Thin OS shell: move bytes between the pipe/PTY and the pure `ProtoRuntime` core.
         run_ok = try {
-            let mux = hema.proto.MuxState.new(16, 16)
-            let pty_backlog = Vec.new<hema.proto.Frame>()
-            let assets_backlog = Vec.new<Vec<u8>>()
-            let stdin_closed = false
-
-            while !srv.closed && !stdin_closed {
+            while !rt.finished() {
                 let drained = 0u64
-                while !srv.closed && drained < 32 {
+                while !rt.srv.closed && drained < 32 {
                     match in_ch.try_recv() {
                         .Ok(frame) => {
                             drained += 1
-                            if frame.channel == .Pty && frame.stream_id == bridge.stream_id {
-                                bridge.write_input(frame.payload)?
-                            } else {
-                                if frame.channel == .Control {
-                                    let maybe_ctrl: Option<hema.proto.ControlMsg> = try { .Some(hema.proto.decode_control(frame.payload)?) } catch {
-                                        hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => .None
+                            let res = rt.ingest(frame, draw, update)?
+                            for w in move res.outputs {
+                                std.sys.Stdio.write_out(w)?
+                            }
+                            match res.pty_input {
+                                .Some((_, bytes)) => bridge.write_input(bytes)?
+                                .None => {}
+                            }
+                            match res.pty_resize {
+                                .Some((rows, cols)) => {
+                                    let resized = try { bridge.resize(rows, cols)?; true } catch {
+                                        std.sys.IoError { .. } => false
                                     }
-                                    if maybe_ctrl is .Some(.WindowUpdate { channel, credits, .. }) {
-                                        for _ in 0..credits.to_u64() {
-                                            mux = match channel {
-                                                .Pty => mux.step(.GrantPtyCredit) ?? mux
-                                                .Assets => mux.step(.GrantAssetCredit) ?? mux
-                                                _ => mux
-                                            }
-                                        }
-                                    }
-                                }
-
-                                let out_frames = srv.handle_frame(frame, draw, update)?
-                                for wire in move out_frames {
-                                    // Frame header byte 0 is the channel: `Assets` is credit-paced below.
-                                    if !wire.is_empty() && wire[0] == hema.proto.Channel.Assets.to_u8() {
-                                        assets_backlog.push(move wire)
-                                    } else {
-                                        std.sys.Stdio.write_out(wire)?
+                                    if resized {
+                                        rt.note_pty_resized(rows, cols)
                                     }
                                 }
-
-                                match srv.session.primary_pty_viewport() {
-                                    .Some(vp) => {
-                                        if vp.rows > 0 && vp.cols > 0 && (vp.rows != last_pty_rows || vp.cols != last_pty_cols) {
-                                            let resized = try { bridge.resize(vp.rows, vp.cols)?; true } catch {
-                                                std.sys.IoError { .. } => false
-                                            }
-                                            if resized {
-                                                last_pty_rows = vp.rows
-                                                last_pty_cols = vp.cols
-                                            }
-                                        }
-                                    }
-                                    .None => {}
-                                }
+                                .None => {}
                             }
                         }
                         .Err(.Empty) => break
                         .Err(.Closed) => {
-                            stdin_closed = true
+                            rt.close_input()
                             break
                         }
                     }
                 }
 
-                if srv.closed || stdin_closed {
+                if rt.finished() {
                     break
                 }
 
                 match bridge.read_frame(15)? {
-                    .Some(pty_frame) => {
-                        if pty_backlog.len() < 16 {
-                            pty_backlog.push(move pty_frame)
-                        }
-                    }
+                    .Some(pty_frame) => rt.push_pty(move pty_frame)
                     .None => {}
                 }
 
-                if !pty_backlog.is_empty() {
-                    if mux.pty_credits == 0 {
-                        mux = mux.step(.GrantPtyCredit) ?? mux
-                    }
-                    let sent_now = Vec.new<hema.proto.Frame>()
-                    let remaining = Vec.new<hema.proto.Frame>()
-                    for pf in move pty_backlog {
-                        if mux.pty_credits > 0 {
-                            mux = mux.step(.Enqueue(.Pty)) ?? mux
-                            mux = mux.step(.SendNext) ?? mux
-                            sent_now.push(move pf)
-                        } else {
-                            remaining.push(move pf)
-                        }
-                    }
-                    pty_backlog = move remaining
-                    for pf in sent_now {
-                        let wire = hema.proto.encode_frame(pf, false)?
-                        std.sys.Stdio.write_out(wire)?
-                    }
-                }
-
-                // Media chunks: lowest priority, one credit per chunk, same fair refill as Pty
-                // for legacy hosts that never send `WindowUpdate`.
-                if !assets_backlog.is_empty() {
-                    if mux.asset_credits == 0 {
-                        mux = mux.step(.GrantAssetCredit) ?? mux
-                    }
-                    let sent_now = Vec.new<Vec<u8>>()
-                    let remaining = Vec.new<Vec<u8>>()
-                    for w in move assets_backlog {
-                        if mux.asset_credits > 0 {
-                            mux = mux.step(.Enqueue(.Assets)) ?? mux
-                            mux = mux.step(.SendNext) ?? mux
-                            sent_now.push(move w)
-                        } else {
-                            remaining.push(move w)
-                        }
-                    }
-                    assets_backlog = move remaining
-                    for w in sent_now {
-                        std.sys.Stdio.write_out(w)?
-                    }
+                for w in rt.drain()? {
+                    std.sys.Stdio.write_out(w)?
                 }
             }
             true
