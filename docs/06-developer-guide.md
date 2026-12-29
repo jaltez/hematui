@@ -22,10 +22,11 @@ blood pkg fetch
 ```
 
 Toolchain notes (verified on Blood `0.0.23`):
-- **Clang 16–19 only.** Blood 0.0.23 passes `-fno-gnu-inline-asm` when compiling C. Clang ≤ 19 ignores the unknown flag; Clang ≥ 20 honours it and `pkg/ui`'s own `__asm__(...)` dependency-list macros fail to compile (`GNU-style inline assembly is disabled`), which makes every test touching `pkg/ui` "refused". CI uses Ubuntu 24.04's Clang 18.
+- **Clang 16–18 only (18 verified in CI).** Blood 0.0.23 passes `-fno-gnu-inline-asm` when compiling C. Clang 18 ignores the unknown flag; Clang ≥ 19 honours it and `pkg/ui`'s own `__asm__(...)` dependency-list macros fail to compile (`GNU-style inline assembly is disabled`), which makes every test touching `pkg/ui` "refused". This is upstream [#229](https://github.com/anomalyco/blood/issues/229), fixed in v0.0.24; until the toolchain pin moves, use Clang 18 or a `BLOOD_CC` wrapper that drops the flag (a three-line `sh` script `exec`-ing the real `clang` without `-fno-gnu-inline-asm`).
 - **`wasm-ld` must match your Clang.** A mismatch fails the WASM link with `Opaque pointers are only supported in -opaque-pointers mode`; point `BLOOD_WASM_LD` at the matching linker (e.g. `/usr/lib/llvm-<N>/bin/wasm-ld`).
 - **Node ≥ 22** for `scripts/verify-wasm-e2e.mjs` (gate 9): `ui_web_js/abi.js` is a browser ES module without a `package.json`, and Node only auto-detects ESM syntax in `.js` files since v22.7.
 - `BLOOD_CC` overrides the C compiler used for FFI sources.
+- What else HemaTUI is waiting on upstream (and the v0.0.26 upgrade): [upstream/README.md](upstream/README.md).
 
 ---
 

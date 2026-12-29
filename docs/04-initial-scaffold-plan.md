@@ -8,7 +8,7 @@ This document details the exact, concrete steps that took the empty repository r
 
 ## Step 1 — Install & Verify the Blood Toolchain
 
-Install the pinned pre-alpha toolchain and verify prerequisites (`glibc 2.27+`, `clang 16+` (≤ 19 with Blood 0.0.23), optional `wasm-ld` for Phase 5):
+Install the pinned pre-alpha toolchain and verify prerequisites (`glibc 2.27+`, `clang 16+` (≤ 18 with Blood 0.0.23), optional `wasm-ld` for Phase 5):
 
 ```sh
 # 1. Verify system prerequisites

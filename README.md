@@ -54,7 +54,7 @@ flowchart TD
 
 ## Quickstart & Verification
 
-Prerequisites: Blood `0.0.23` (pinned in `workspace.blood`), Clang **16–19** with a matching `wasm-ld` (Clang ≥ 20 breaks Blood 0.0.23's `pkg/ui` C sources, see the [developer guide](docs/06-developer-guide.md#1-prerequisites)), and Node ≥ 22 for the WASM E2E gate.
+Prerequisites: Blood `0.0.23` (pinned in `workspace.blood`), Clang **16–18** with a matching `wasm-ld` (Clang ≥ 19 breaks Blood 0.0.23's `pkg/ui` C sources — upstream [#229](https://github.com/anomalyco/blood/issues/229), fixed in v0.0.24; see the [developer guide](docs/06-developer-guide.md#1-prerequisites)), and Node ≥ 22 for the WASM E2E gate.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

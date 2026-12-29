@@ -18,8 +18,8 @@ blood pkg fetch                      # dependency provenance receipts (any fresh
 ./scripts/verify-all.sh              # must print "ALL 11 VERIFICATION GATES PASSED" first
 ```
 
-On a machine with Clang ≥ 20 see [06-developer-guide.md](06-developer-guide.md#1-prerequisites):
-Blood 0.0.23 needs Clang 16–19 (or a `BLOOD_CC` shim dropping `-fno-gnu-inline-asm`), and
+On a machine with Clang ≥ 19 see [06-developer-guide.md](06-developer-guide.md#1-prerequisites):
+Blood 0.0.23 needs Clang ≤ 18 (or a `BLOOD_CC` wrapper dropping `-fno-gnu-inline-asm`), and
 `wasm-ld` must match your Clang (`BLOOD_WASM_LD`).
 
 ---
