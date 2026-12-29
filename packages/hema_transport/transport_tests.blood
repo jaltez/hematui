@@ -26,12 +26,15 @@ test "build_ssh_command constructs safe argv with ProxyJump and POSIX quoting" {
     assert cmd.args[4] == "2222"
     assert cmd.args[5] == "-J"
     assert cmd.args[6] == "bastion.example.com"
-    assert cmd.args[7] == "-i"
-    assert cmd.args[8] == "/home/u/.ssh/id_ed25519"
-    assert cmd.args[9] == "--"
-    assert cmd.args[10] == "ops@prod.example.com"
-    assert cmd.args[11] == "'hema_demo' '--proto' 'hello '\\''world'\\'''"
-    assert cmd.args.len() == 12
+    // An explicit identity implies IdentitiesOnly.
+    assert cmd.args[7] == "-o"
+    assert cmd.args[8] == "IdentitiesOnly=yes"
+    assert cmd.args[9] == "-i"
+    assert cmd.args[10] == "/home/u/.ssh/id_ed25519"
+    assert cmd.args[11] == "--"
+    assert cmd.args[12] == "ops@prod.example.com"
+    assert cmd.args[13] == "'hema_demo' '--proto' 'hello '\\''world'\\'''"
+    assert cmd.args.len() == 14
 
     // Opt-in for throwaway hosts: non-interactive host-key options are inserted before -p.
     let insecure = SshTarget {
@@ -53,9 +56,11 @@ test "build_ssh_command constructs safe argv with ProxyJump and POSIX quoting" {
     assert cmd2.args[10] == "ConnectTimeout=10"
     assert cmd2.args[11] == "-p"
     assert cmd2.args[12] == "2222"
-    assert cmd2.args[18] == "ops@prod.example.com"
-    assert cmd2.args[19] == "'hema_demo' '--proto' 'hello '\\''world'\\'''"
-    assert cmd2.args.len() == 20
+    assert cmd2.args[15] == "-o"
+    assert cmd2.args[16] == "IdentitiesOnly=yes"
+    assert cmd2.args[20] == "ops@prod.example.com"
+    assert cmd2.args[21] == "'hema_demo' '--proto' 'hello '\\''world'\\'''"
+    assert cmd2.args.len() == 22
 }
 
 test "property: FrameStream reassembles arbitrarily fragmented multi-frame SSH streams" {
