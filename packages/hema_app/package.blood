@@ -15,5 +15,6 @@ Package {
     ]
     test_deps: [
         Dep { name: "hema.host.core", caps: [] }
+        Dep { name: "verify", source: .Blood }
     ]
 }

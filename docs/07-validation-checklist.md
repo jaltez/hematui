@@ -1,6 +1,6 @@
 # Validation Checklist — Real Devices & Terminals
 
-CI proves the protocol, the kernels and the codecs headlessly (11 gates, 53 tests). It cannot see
+CI proves the protocol, the kernels and the codecs headlessly (11 gates, 54 tests). It cannot see
 a GPU window, a phone, or a real terminal. This checklist is the manual pass that closes that gap.
 Run it on a milestone, or whenever `pkg/ui`, `pkg/tui` or `pkg/ui/web` change underneath us, and
 record the outcome in the table at the end.
@@ -18,9 +18,8 @@ blood pkg fetch                      # dependency provenance receipts (any fresh
 ./scripts/verify-all.sh              # must print "ALL 11 VERIFICATION GATES PASSED" first
 ```
 
-On a machine with Clang ≥ 19 see [06-developer-guide.md](06-developer-guide.md#1-prerequisites):
-Blood 0.0.23 needs Clang ≤ 18 (or a `BLOOD_CC` wrapper dropping `-fno-gnu-inline-asm`), and
-`wasm-ld` must match your Clang (`BLOOD_WASM_LD`).
+`blood` auto-dispatches to the toolchain pinned in `workspace.blood` (0.0.26). `wasm-ld` must
+match your Clang (`BLOOD_WASM_LD`); see [06-developer-guide.md](06-developer-guide.md#1-prerequisites).
 
 ---
 

@@ -211,19 +211,19 @@ pub fn parse_http_request(raw: [u8]) -> Option<HttpRequest> {
 /// Encodes an unmasked server-to-client RFC 6455 WebSocket frame.
 pub fn encode_ws_frame(opcode: WsOpcode, payload: [u8]) -> Vec<u8> {
     let len = payload.len()
-    let w = std.bytes.Writer.with_capacity(len + 10)
-    w.push_u8(0x80u8 | opcode.to_u8())
+    let w = Vec.with_capacity<u8>(len + 10)
+    w.push(0x80u8 | opcode.to_u8())
     if len <= 125 {
-        w.push_u8(len.to_u8())
+        w.push(len.to_u8())
     } else if len <= 65535 {
-        w.push_u8(126u8)
+        w.push(126u8)
         w.push_u16_be(len.to_u16())
     } else {
-        w.push_u8(127u8)
+        w.push(127u8)
         w.push_u64_be(len)
     }
     w.push_bytes(payload)
-    w.into_vec()
+    w
 }
 
 /// Decodes one complete RFC 6455 WebSocket frame from `src`.

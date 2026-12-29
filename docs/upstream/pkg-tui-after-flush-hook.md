@@ -21,8 +21,8 @@ Concretely: after `rt.flush(mut h)` I want to emit
 `CSI <row>;<col> H` + `ESC _ G a=t,i=<id> … ESC \` (or a Sixel payload) for the rect of a
 `Canvas`-like node, every frame that node is on screen, without forking the loop.
 
-Version: `blood 0.0.23 (#304e45c1)` on Linux x86_64 (Ubuntu 24.04, Clang 18); same API surface
-on `dev` as far as I can tell.
+Version: `blood 0.0.26 (#9278c48e)` on Linux x86_64 (Ubuntu 22.04, Clang 20); the private
+helpers listed below are the same on 0.0.23 and 0.0.26.
 
 **Proposed behavior**
 

@@ -8,7 +8,7 @@ This document details the exact, concrete steps that took the empty repository r
 
 ## Step 1 — Install & Verify the Blood Toolchain
 
-Install the pinned pre-alpha toolchain and verify prerequisites (`glibc 2.27+`, `clang 16+` (≤ 18 with Blood 0.0.23), optional `wasm-ld` for Phase 5):
+Install the pinned pre-alpha toolchain and verify prerequisites (`glibc 2.27+`, `clang 16+`, optional `wasm-ld` for Phase 5):
 
 ```sh
 # 1. Verify system prerequisites
@@ -16,7 +16,7 @@ clang --version
 ldd --version | head -n 1
 
 # 2. Install Blood (official installer, pinned version)
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.23
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.26
 export PATH="$HOME/.blood/bin:$PATH"
 blood pkg fetch
 
@@ -25,7 +25,7 @@ blood --version
 ```
 
 > [!IMPORTANT]
-> The compiler version is pinned via `toolchain: "0.0.23"` in `workspace.blood`, so upstream pre-alpha breaking changes never break builds unexpectedly.
+> The compiler version is pinned via `toolchain` in `workspace.blood` (`0.0.23` at scaffold time, `0.0.26` today), so upstream pre-alpha breaking changes never break builds unexpectedly.
 
 ---
 

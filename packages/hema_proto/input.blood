@@ -14,34 +14,34 @@ pub enum InputEvent {
 }
 
 pub fn encode_input(ev: InputEvent) -> Vec<u8> {
-    let w = std.bytes.Writer.with_capacity(24)
+    let w = Vec.with_capacity<u8>(24)
     match ev {
         .ClickAction(aid) => {
-            w.push_u8(1)
+            w.push(1)
             w.push_u32_le(aid.raw)
         }
         .Key { code, mods } => {
-            w.push_u8(2)
+            w.push(2)
             w.push_u32_le(code)
-            w.push_u8(mods)
+            w.push(mods)
         }
         .Resize { cols, rows, px_w, px_h } => {
-            w.push_u8(3)
+            w.push(3)
             w.push_u16_le(cols)
             w.push_u16_le(rows)
             w.push_u16_le(px_w)
             w.push_u16_le(px_h)
         }
         .SplitDragged { id, ratio_bp } => {
-            w.push_u8(4)
+            w.push(4)
             w.push_u64_le(id.raw)
             w.push_u16_le(ratio_bp)
         }
         .Close => {
-            w.push_u8(5)
+            w.push(5)
         }
         .TextChanged { id, text } => {
-            w.push_u8(6)
+            w.push(6)
             w.push_u64_le(id.raw)
             let raw = std.bytes.of_str(text)
             let capped = if raw.len() > MAX_INPUT_TEXT_BYTES { MAX_INPUT_TEXT_BYTES } else { raw.len() }
@@ -49,7 +49,7 @@ pub fn encode_input(ev: InputEvent) -> Vec<u8> {
             w.push_bytes(raw[0..capped])
         }
     }
-    w.into_vec()
+    w
 }
 
 pub fn decode_input(src: [u8]) -> InputEvent fails { WireError } {
