@@ -10,8 +10,8 @@ HemaTUI lets you write one pure Elm-style Blood application (`State` + `Msg` + `
 ## 1. Prerequisites
 
 ```sh
-# Install Blood 0.0.23+ (pinned in workspace.blood)
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.23
+# Install Blood 0.0.26+ (the version pinned in workspace.blood; `blood` auto-dispatches to it)
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.26
 export PATH="$HOME/.blood/bin:$PATH"
 
 # Linux requires Clang 16+ and a wasm-ld matching your Clang's major version
@@ -21,12 +21,13 @@ sudo apt install clang lld
 blood pkg fetch
 ```
 
-Toolchain notes (verified on Blood `0.0.23`):
-- **Clang 16–18 only (18 verified in CI).** Blood 0.0.23 passes `-fno-gnu-inline-asm` when compiling C. Clang 18 ignores the unknown flag; Clang ≥ 19 honours it and `pkg/ui`'s own `__asm__(...)` dependency-list macros fail to compile (`GNU-style inline assembly is disabled`), which makes every test touching `pkg/ui` "refused". This is upstream [#229](https://github.com/anomalyco/blood/issues/229), fixed in v0.0.24; until the toolchain pin moves, use Clang 18 or a `BLOOD_CC` wrapper that drops the flag (a three-line `sh` script `exec`-ing the real `clang` without `-fno-gnu-inline-asm`).
+Toolchain notes (verified on Blood `0.0.26`):
+- **Clang 16+** (18 in CI, 20 verified locally; no `BLOOD_CC` wrapper needed). On Blood ≤ 0.0.23, Clang ≥ 19 failed to build `pkg/ui`'s C sources because the compiler passed `-fno-gnu-inline-asm` (upstream [#229](https://github.com/anomalyco/blood/issues/229)); the fix shipped in v0.0.24 and is what this pin includes.
+- **The workspace pin drives everything.** `toolchain` in `workspace.blood` selects the installed toolchain (`blood` auto-dispatches), `blood pkg update` re-pins `package.lock` to that release's package tags, and CI installs whatever version is pinned.
 - **`wasm-ld` must match your Clang.** A mismatch fails the WASM link with `Opaque pointers are only supported in -opaque-pointers mode`; point `BLOOD_WASM_LD` at the matching linker (e.g. `/usr/lib/llvm-<N>/bin/wasm-ld`).
 - **Node ≥ 22** for `scripts/verify-wasm-e2e.mjs` (gate 9): `ui_web_js/abi.js` is a browser ES module without a `package.json`, and Node only auto-detects ESM syntax in `.js` files since v22.7.
 - `BLOOD_CC` overrides the C compiler used for FFI sources.
-- What else HemaTUI is waiting on upstream (and the v0.0.26 upgrade): [upstream/README.md](upstream/README.md).
+- What else HemaTUI is waiting on upstream: [upstream/README.md](upstream/README.md).
 
 ---
 
@@ -112,7 +113,7 @@ This runs (CI executes exactly the same script on `ubuntu-24.04`):
 0. `blood pkg fetch` — verifies dependency provenance receipts for `package.lock` (required on any fresh machine)
 1. `blood check` across all 13 workspace packages (8 `packages/` + 5 `apps/`)
 2. `blood lint` (0 findings gate)
-3. `blood test` — 53 tests: unit tests, `std.Tape` property fuzzing, 3 exhaustive `pkg/verify` finite-state proofs, a 200-trial deterministic discrete-event network simulation (`hema_transport/sim_tests.blood`: 50–250 ms RTT, MTU fragmentation, PTY flood, SSH drop → `Control.Resume`), live OS pipes, live OS PTY, live TCP WebSocket, headless `pkg/ui` GPU renders, and `pkg/ui/web` 12-plane WASM surface tests
+3. `blood test` — 54 tests: unit tests, `std.Tape` property fuzzing, 3 exhaustive `pkg/verify` finite-state proofs, a 200-trial deterministic discrete-event network simulation (`hema_transport/sim_tests.blood`: 50–250 ms RTT, MTU fragmentation, PTY flood, SSH drop → `Control.Resume`), live OS pipes, live OS PTY, live TCP WebSocket, headless `pkg/ui` GPU renders, and `pkg/ui/web` 12-plane WASM surface tests
 4. Native builds (`hema_demo`, `hema_ops`, `hema_host` and `hema_ws_bridge`)
 5. **Live two-process E2E IPC + PTY probe**: `hema_host --exec-probe hema_demo --proto`, plus a `hema_ops` console snapshot
 6. Headless GPU compositor probe on both `Wide` desktop and `Compact` mobile viewports
@@ -146,7 +147,7 @@ See [07-validation-checklist.md](07-validation-checklist.md) for the manual pass
 
 ---
 
-## 4. Measured Baseline Benchmarks (Blood `0.0.23`, Linux `x86_64`)
+## 4. Measured Baseline Benchmarks (Blood `0.0.26`, Linux `x86_64`)
 
 | Metric | Measured Result |
 |---|---|
@@ -157,7 +158,7 @@ See [07-validation-checklist.md](07-validation-checklist.md) for the manual pass
 | Client-side `pkg/motion` `POP.enter` spring settle time | **17 frames @ 60 fps** (0 network bytes during animation) |
 | Live two-process E2E IPC (`hema_host --exec-probe` ↔ `hema_demo --proto` + live `pkg/pty` → `pkg/vt`) | **Pass** (`gen=3`, `nodes=16`, `live_pty_echo=true`, `exited_zero=true`) |
 | Live V8/Node E2E (`hema_host_web.wasm` ↔ `hema_ws_bridge` ↔ `hema_demo --proto` + reconnect) | **Pass** (`quads=18`, `runs=16`, `controls=8`, `gen=2`, `resume=ok`) |
-| `hema_host_web.wasm` (`wasm32-unknown-unknown --emit cdylib --release`, full `hema.proto` + `pkg/lz4` + `pkg/vt` + `pkg/motion` + `pkg/ui/web`) | **1,814,224 B raw / 649,410 B gzipped** (CI, Clang 18; `gzip -c` default level) |
-| Workspace test suite (`blood test`) | **53 / 53 passed**, **0 lint findings** |
+| `hema_host_web.wasm` (`wasm32-unknown-unknown --emit cdylib --release`, full `hema.proto` + `pkg/lz4` + `pkg/vt` + `pkg/motion` + `pkg/ui/web`) | **1,863,106 B raw / 658,235 B gzipped** (CI, Clang 18; `gzip -c` default level; +48 KB raw versus Blood 0.0.23 from the larger upstream `ui`/`ui.web`) |
+| Workspace test suite (`blood test`) | **54 / 54 passed**, **0 lint findings** |
 
 The wire sizes and the spring settle time are byte-for-byte identical on Clang 18 (CI) and Clang 20; the WASM size shifts by a few KB with the Clang version.
