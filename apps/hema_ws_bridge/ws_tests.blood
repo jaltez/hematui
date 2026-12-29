@@ -181,3 +181,25 @@ test "live localhost TCP WebSocket upgrade exchanges binary HemaProto frame over
         assert server_received
     }
 }
+
+test "parse_bridge_args binds loopback by default and accepts --bind 0.0.0.0 for LAN phones" {
+    let dflt = parse_bridge_args(["--port", "9000"])
+    assert dflt.port == 9000
+    assert dflt.bind_ip == 0x7f00_0001u32 && dflt.bind_label == "127.0.0.1"
+    assert dflt.backend.is_none()
+
+    let lan = parse_bridge_args(["--bind", "0.0.0.0", "--exec", "/tmp/hema_demo", "--proto"])
+    assert lan.bind_ip == 0u32 && lan.bind_label == "0.0.0.0"
+    assert lan.port == 8787
+    match lan.backend {
+        .Some(.Local { program, args }) => {
+            assert program == "/tmp/hema_demo"
+            assert args.len() == 1 && args[0] == "--proto"
+        }
+        _ => assert false,
+    }
+
+    // Invalid literals (and IPv6) keep the safe loopback default.
+    assert parse_bridge_args(["--bind", "nope"]).bind_ip == 0x7f00_0001u32
+    assert parse_bridge_args(["--bind", "::1"]).bind_ip == 0x7f00_0001u32
+}

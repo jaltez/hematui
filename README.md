@@ -99,3 +99,4 @@ blood run hema.host.main -- connect user@host --jump bastion -- hema_demo --prot
 | [04-initial-scaffold-plan.md](docs/04-initial-scaffold-plan.md) | Initial scaffold plan & milestone status checklist (complete; kept as historical record) |
 | [05-mobile-and-resumability.md](docs/05-mobile-and-resumability.md) | Mobile SSH compatibility (Termux, Moshi, Herdr), Scene-Graph SSP resumption, responsive multi-client viewports, and 3-tier mobile rollout |
 | [06-developer-guide.md](docs/06-developer-guide.md) | Hands-on guide to building and running HemaTUI apps in Blood + measured benchmarks |
+| [07-validation-checklist.md](docs/07-validation-checklist.md) | Manual pass on real devices: GPU window, PWA on a phone, classic terminals, remote SSH bandwidth |

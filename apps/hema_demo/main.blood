@@ -81,9 +81,9 @@ pub fn draw_media(s: State, mut v: hema.kit.View<Msg>) {
         v.text("title", "HemaTUI MediaPreview — PNG over Channel.Assets", .{ bold: true })
         v.media_preview("icon", hema.kit.MediaSpec {
             asset_id: "icon:demo",
-            alt_text: "Demo icon (12x8 RGBA PNG)",
-            px_w: 12,
-            px_h: 8,
+            alt_text: "Demo chart (96x64 RGBA PNG)",
+            px_w: 96,
+            px_h: 64,
         })
         v.text("hint", "hema-host decodes it with pkg/image and uploads it to the GPU; other hosts show the alt text.", .{ dim: true })
         v.button("inc", "Ticks: ${s.count} (+1)", .Increment, true)

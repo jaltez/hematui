@@ -9,19 +9,42 @@ pub enum BackendTarget {
 @derive(Eq, Show)
 pub struct BridgeConfig {
     pub port: u16 = 8787u16,
+    /// IPv4 address to serve on (`--bind`): loopback by default, `0.0.0.0` for LAN phones.
+    pub bind_ip: u32 = 0x7f00_0001u32,
+    pub bind_label: str = "127.0.0.1",
     pub pwa_dir: str = "apps/hema_host_web/pwa",
     pub backend: Option<BackendTarget> = .None,
 }
 
 pub fn parse_bridge_args(args: [str]) -> BridgeConfig {
     let port: u16 = 8787u16
+    let bind_ip: u32 = 0x7f00_0001u32
+    let bind_label = "127.0.0.1"
     let pwa_dir = "apps/hema_host_web/pwa"
     let backend: Option<BackendTarget> = .None
 
     let i: u64 = 0
     while i < args.len() {
         let tok = args[i]
-        if tok == "--port" && i + 1 < args.len() {
+        if tok == "--bind" && i + 1 < args.len() {
+            // IPv4 literal only (invalid or IPv6 values keep the loopback default).
+            let parsed: Option<u32> = try {
+                match std.sys.IpAddr.parse(args[i + 1])? {
+                    .V4(a) => .Some(a.addr)
+                    .V6(_) => .None
+                }
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            match parsed {
+                .Some(ip) => {
+                    bind_ip = ip
+                    bind_label = args[i + 1].clone()
+                }
+                .None => {}
+            }
+            i += 2
+        } else if tok == "--port" && i + 1 < args.len() {
             let p = try { std.num.parse_u64(args[i + 1])? } catch {
                 std.Malformed { .. } | std.Overflow => 8787u64
             }
@@ -86,7 +109,7 @@ pub fn parse_bridge_args(args: [str]) -> BridgeConfig {
         }
     }
 
-    BridgeConfig { port, pwa_dir, backend }
+    BridgeConfig { port, bind_ip, bind_label, pwa_dir, backend }
 }
 
 priv fn send_http_response(fd: std.os.Fd, status: str, content_type: str, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -247,13 +270,16 @@ priv fn spawn_backend(target: BackendTarget) -> std.sys.IoChild needs { std.sys.
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let cfg = parse_bridge_args(std.os.args())
-        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: cfg.port }
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: cfg.bind_ip }, port: cfg.port }
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let bound_port = std.sys.Net.local_port(listener)?
 
-        std.sys.Stdio.write_out("hema-ws-bridge listening on http://127.0.0.1:${bound_port}/ (ws://127.0.0.1:${bound_port}/hema)\n")?
+        std.sys.Stdio.write_out("hema-ws-bridge listening on http://${cfg.bind_label}:${bound_port}/ (ws://${cfg.bind_label}:${bound_port}/hema)\n")?
         std.sys.Stdio.write_out("serving PWA assets from: ${cfg.pwa_dir}\n")?
+        if cfg.bind_ip != 0x7f00_0001u32 {
+            std.sys.Stdio.write_out("warning: unauthenticated and reachable beyond this machine; use trusted networks only (or Tailscale / an ssh -L tunnel)\n")?
+        }
 
         let maybe_child: Option<std.sys.IoChild> = match cfg.backend {
             .Some(target) => .Some(spawn_backend(target)?)

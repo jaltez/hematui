@@ -135,7 +135,13 @@ blood run hema.host.main -- connect user@server --jump bastion -- /path/to/hema_
 
 # 4. Build the Tier-2 Mobile/Cross-OS WebAssembly PWA artifact (dist dir defaults to /tmp/hematui-verify/pwa)
 scripts/build-pwa.sh
+
+# 5. Serve the PWA with a backend (loopback by default; --bind 0.0.0.0 for LAN phones — unauthenticated)
+/tmp/hematui-verify/hema_ws_bridge --port 8787 --pwa-dir /tmp/hematui-verify/pwa --exec /tmp/hematui-verify/hema_demo --proto
+/tmp/hematui-verify/hema_ws_bridge --port 8787 --pwa-dir /tmp/hematui-verify/pwa connect user@server -- /path/to/hema_demo --proto
 ```
+
+See [07-validation-checklist.md](07-validation-checklist.md) for the manual pass on real devices.
 
 ---
 
