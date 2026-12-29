@@ -1,0 +1,77 @@
+namespace hema.demo
+
+test "trained dictionary matches the baked HEMA_LZ4_DICT and compresses the trace corpus at least as well as v0" {
+    let corpus = collect_trace_patches()
+    assert corpus.len() >= 150
+
+    let trained = train_dictionary(corpus)
+    assert trained == hema.proto.HEMA_LZ4_DICT
+
+    let total_v0: u64 = 0
+    let total_trained: u64 = 0
+    let dict_frames: u64 = 0
+    for idx in 0..corpus.len() {
+        let payload = corpus[idx].clone()
+        let frame = hema.proto.Frame {
+            channel: .Scene,
+            flags: hema.proto.FLAG_COMMIT,
+            stream_id: 0,
+            payload,
+        }
+        total_v0 += hema.proto.encode_frame_with_dict(frame, true, HEMA_LZ4_DICT_V0)?.len()
+        let wire = hema.proto.encode_frame_with_dict(frame, true, hema.proto.HEMA_LZ4_DICT)?
+        total_trained += wire.len()
+        let (decoded, _) = hema.proto.decode_frame(wire)?
+        assert decoded.payload == frame.payload
+        if (wire[1] & hema.proto.FLAG_DICT_LZ4) != 0 {
+            dict_frames += 1
+        }
+    }
+    assert total_trained <= total_v0
+    assert dict_frames > 0
+}
+
+test "reference wire sizes with the trained dictionary stay within the verified baseline" {
+    let srv = hema.app.AppServer.new<State, Msg>(State {})
+    let desktop = hema.host.core.HostSession.new()
+
+    let wire1 = srv.emit_delta(draw)?
+    let _ = desktop.apply_wire_frame(wire1)?
+    assert wire1.len() <= 775
+
+    let r1 = srv.handle_frame(hema.proto.Frame {
+        channel: .Input,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_input(.ClickAction(hema.proto.ActionId.new(0))),
+    }, draw, update)?
+    assert r1.len() == 1
+    let _ = desktop.apply_wire_frame(r1[0])?
+    assert r1[0].len() <= 141
+
+    let r2 = srv.handle_frame(hema.proto.Frame {
+        channel: .Input,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_input(.ClickAction(hema.proto.ActionId.new(1))),
+    }, draw, update)?
+    assert r2.len() == 1
+    let _ = desktop.apply_wire_frame(r2[0])?
+    assert r2[0].len() <= 191
+
+    let resume_out = srv.handle_frame(hema.proto.Frame {
+        channel: .Control,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_control(.Resume {
+            session_id: srv.session.session_id,
+            client_id: hema.proto.ClientId.new(2),
+            last_acked_gen: 1,
+            viewport: hema.proto.ViewportProfile.mobile(44, 24, 390, 844),
+        })?,
+    }, draw, update)?
+    assert resume_out.len() == 2
+    let _ = desktop.apply_wire_frame(resume_out[0])?
+    let _ = desktop.apply_wire_frame(resume_out[1])?
+    assert resume_out[1].len() <= 302
+}

@@ -2,9 +2,11 @@ namespace hema.proto
 
 pub const FRAME_HEADER_BYTES: u64 = 8
 
-/// Shared v1 static LZ4 external dictionary pre-seeded with recurring HemaTUI
-/// scene-graph tokens and technical UI strings to shrink tiny SSH deltas (< 1 KiB).
-pub const HEMA_LZ4_DICT: str = "HemaTUI Terminal 2.0 Controls Command Palette Remote Shell Status Inbox Approve Reject Dismiss Latency diff: @@ - packages/ blood run deploy staging canary ok| run| err| Spring-animated overlay pkg/motion POP.enter workspace main_pane controls inbox shell"
+/// Shared v1 static LZ4 external dictionary, trained on real `ScenePatch` traces
+/// (159 workbench/ops patches via `hema.demo.collect_trace_patches` + `hema.demo.train_dictionary`,
+/// seeded with the original hand-written UI tokens so they are never lost) to shrink
+/// tiny SSH deltas (< 1 KiB).
+pub const HEMA_LZ4_DICT: str = "HemaTUI Terminal 2.0 Controls Command Palette Remote Shell Status Inbox Approve Reject Dismiss Latency diff: @@ - packages/ blood run deploy staging canary ok| run| err| Spring-animated overlay pkg/motion POP.enter workspace main_pane controls inbox shellckages/hema_SH Frame LatencySSH Frame Latencackages/hema_transport/stream.blages/hema_transport/stream.bloodapps/hema_demo/dict_traces.bloodackages/hema_kernel/session.bloockages/hema_kernel/session.bloodackages/hema_kit/view.blackages/hema_proto/frameages/hema_kit/view.bloodages/hema_proto/frame.bles/hema_proto/frame.bloos/hema_proto/frame.bloodapps/hema_host/render.blpps/hema_host/render.blops/hema_host/render.bloos/hema_host/render.blooddiff --git a/packages/heapps/hema_ops/main.blood = lz4.compress_block_with_dict( --git a/apps/hema_host/render.blood b/apps/hema_host/render.blo a/packages/hema_transport/stream.blood b/packages/hema_transpor compressed = lz4.compress_block_with_dict(raw, +.NextFile => if s.selected + 1 < s.files.len() { s.selected += k|hema_proto proofs greek|ssh mux 0% packet lossok|hema_proto proofs greok|ssh mux 0% packet los|hema_proto proofs green let out = lz4.compress_block_with_dict(src, dicet dict_bytes = std.bytes.of_strlet dict_bytes = std.bytes.of_stt dict_bytes = std.bytes.of_str(ok|branch: dict-training ?? packages/hema_transport/stre+let compressed = lz4.compress_b.compress_block_with_dict(raw, d@ -18,3 +18,4 @@ fn encode_frame@@ -18,3 +18,4 @@ fn encode_framcompress_block_with_dict(raw, dimpress_block_with_dict(raw, dictpress_block_with_dict(raw, dict)ress_block_with_dict(raw, dict)?k|git fsck cleann|changed files:ok|git fsck clearun|changed file|changed files:   apps/hema_ wire = encode_frame_with_dict(frame, true, dict-let dict_bytes = std.bytes.of_str(HEMA_LZ4_DICT M  apps/hema_demo/dict_traces.bpackages/hema_proto/frame.blood apps/hema_host/pump.bloopps/hema_host/pump.blood +103,8 @@ priv fn lz4_try_block -101,6 +103,8 @@ priv fn lz4_tr a/packages/hema_kit/view.blood  active_file, s.diff_lines.clone let flags = frame.flags"
 
 @derive(Eq, Show)
 pub struct Frame {
@@ -27,6 +29,14 @@ priv fn lz4_try_block_dict(src: [u8], dict: [u8]) -> Vec<u8> {
 }
 
 pub fn encode_frame(frame: Frame, try_compress: bool) -> Vec<u8> fails { WireError } {
+    encode_frame_with_dict(frame, try_compress, HEMA_LZ4_DICT)?
+}
+
+/// Like `encode_frame`, but compresses against an explicit external LZ4 dictionary.
+/// Used by the dictionary-training harness to evaluate candidate dictionaries on
+/// real ScenePatch traces; production traffic goes through `encode_frame`, which
+/// passes the shared static `HEMA_LZ4_DICT`. Wire flags and framing are unchanged.
+pub fn encode_frame_with_dict(frame: Frame, try_compress: bool, dict: str) -> Vec<u8> fails { WireError } {
     if frame.payload.len() > MAX_DECOMPRESSED_BYTES {
         fail .FrameTooLarge
     }
@@ -43,7 +53,7 @@ pub fn encode_frame(frame: Frame, try_compress: bool) -> Vec<u8> fails { WireErr
         }
 
         // Also test external-dictionary LZ4 (4-byte uncompressed len prefix + dict block)
-        let dict_bytes = std.bytes.of_str(HEMA_LZ4_DICT)
+        let dict_bytes = std.bytes.of_str(dict)
         let dict_lz4 = lz4_try_block_dict(frame.payload, dict_bytes)
         if dict_lz4.len() > 0 && (dict_lz4.len() + 4) < wire_payload.len() {
             let dw = std.bytes.Writer.with_capacity(4 + dict_lz4.len())

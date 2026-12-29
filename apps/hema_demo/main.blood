@@ -119,6 +119,36 @@ pub fn update(mut s: State, move msg: Msg) -> hema.app.AppAction {
     }
 }
 
+/// Rebuilds and evaluates the shared static LZ4 dictionary on the trace corpus:
+/// prints corpus size, total wire bytes over all corpus frames for the empty dict,
+/// the hand-seeded v0 dictionary and the trained dictionary, then the trained
+/// dictionary itself for re-baking `hema.proto.HEMA_LZ4_DICT`.
+priv fn run_train_dict() needs { std.sys.Stdio } fails { std.sys.IoError, hema.proto.WireError } {
+    let corpus = collect_trace_patches()
+    let trained = train_dictionary(corpus)
+
+    let total_plain: u64 = 0
+    let total_v0: u64 = 0
+    let total_trained: u64 = 0
+    for idx in 0..corpus.len() {
+        let payload = corpus[idx].clone()
+        let frame = hema.proto.Frame {
+            channel: .Scene,
+            flags: hema.proto.FLAG_COMMIT,
+            stream_id: 0,
+            payload,
+        }
+        total_plain += hema.proto.encode_frame_with_dict(frame, true, "")?.len()
+        total_v0 += hema.proto.encode_frame_with_dict(frame, true, HEMA_LZ4_DICT_V0)?.len()
+        total_trained += hema.proto.encode_frame_with_dict(frame, true, trained)?.len()
+    }
+
+    std.sys.Stdio.write_out("=== LZ4 dictionary training (trace corpus) ===\n")?
+    std.sys.Stdio.write_out("corpus patches: ${corpus.len()}\n")?
+    std.sys.Stdio.write_out("total wire bytes: no-dict=${total_plain}B  v0=${total_v0}B  trained=${total_trained}B\n")?
+    std.sys.Stdio.write_out("trained dictionary (${trained.len()}B):\n${trained}\n")?
+}
+
 priv fn run_snapshot_demo() needs { std.sys.Stdio } fails { std.sys.IoError, hema.proto.WireError } {
     let srv = hema.app.AppServer.new<State, Msg>(State {})
     let desktop = hema.host.core.HostSession.new()
@@ -208,6 +238,10 @@ pub fn main() -> u8 fails { std.sys.IoError, hema.proto.WireError } {
         }
         if args.len() > 0 && args[0] == "--media" {
             return hema.app.run_auto_with_assets(State {}, "HemaTUI MediaPreview", pty_cfg, demo_assets(), draw_media, update)?
+        }
+        if args.len() > 0 && args[0] == "--train-dict" {
+            run_train_dict()?
+            return 0u8
         }
         run_snapshot_demo()?
         0u8

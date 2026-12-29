@@ -1,0 +1,508 @@
+namespace hema.demo
+
+// Deterministic trace corpus + pure-Blood LZ4 dictionary trainer for `HEMA_LZ4_DICT`.
+//
+// `collect_trace_patches` replays a realistic sequence of workbench state changes
+// (real `draw`, palette toggles, deploy approvals/rejections, varied inbox items,
+// diff files & hunks, `hema_ops`-like git scenes) through the same
+// `hema.kit.View` -> `hema.kernel.diff_trees` -> `hema.proto.encode_patch` pipeline
+// that `hema.app.AppServer.emit_delta` uses, and returns the UNCOMPRESSED patch
+// payloads. `train_dictionary` harvests recurring substrings from that corpus and
+// greedily assembles the shared static external LZ4 dictionary baked into
+// `hema.proto.HEMA_LZ4_DICT`.
+
+/// The original hand-seeded dictionary (v0), kept for regression comparison against
+/// the trained `hema.proto.HEMA_LZ4_DICT` and for `--train-dict` evaluation.
+priv const HEMA_LZ4_DICT_V0: str = "HemaTUI Terminal 2.0 Controls Command Palette Remote Shell Status Inbox Approve Reject Dismiss Latency diff: @@ - packages/ blood run deploy staging canary ok| run| err| Spring-animated overlay pkg/motion POP.enter workspace main_pane controls inbox shell"
+
+/// Deterministic 64-bit LCG (Knuth MMIX constants) for trace variety — never `std.Clock`.
+@derive(Copy)
+priv struct TraceLcg {
+    pub s: u64,
+}
+
+priv fn TraceLcg.new(seed: u64) -> TraceLcg {
+    TraceLcg { s: if seed == 0 { 0x9e3779b97f4a7c15 } else { seed } }
+}
+
+priv fn TraceLcg.next(mut l: TraceLcg) -> u64 {
+    l.s = std.u64.wrapping_mul(l.s, 6364136223846793005)
+    l.s = std.u64.wrapping_add(l.s, 1442695040888963407)
+    l.s >> 33
+}
+
+/// Workbench-like trace state driving the varied `draw_trace` / `draw_ops_trace` scenes.
+@derive(Eq, Show)
+priv struct TraceState {
+    pub count: u64 = 0,
+    pub palette_open: bool = false,
+    pub deploy: DeployDecision = .Pending,
+    pub file_idx: u64 = 0,
+    pub branch: str = "main",
+    pub inbox_seed: u64 = 0,
+    pub sel: u64 = 0,
+}
+
+/// File paths cycled through the trace diff views (recurring technical UI tokens).
+priv fn trace_files() -> Vec<str> {
+    [
+        "packages/hema_proto/frame.blood",
+        "apps/hema_host/render.blood",
+        "packages/hema_kit/view.blood",
+        "apps/hema_ops/main.blood",
+        "packages/hema_kernel/session.blood",
+        "apps/hema_demo/dict_traces.blood",
+        "packages/hema_transport/stream.blood",
+        "apps/hema_host/pump.blood",
+        "packages/hema_pty/bridge.blood",
+        "docs/06-developer-guide.md",
+    ]
+}
+
+/// Varied status-inbox item texts (ok/run/err prefixes like the real workbench).
+priv fn trace_inbox(s: TraceState) -> Vec<str> {
+    match s.inbox_seed % 5 {
+        0 => ["ok|hema_proto proofs green", "run|awaiting deploy approval", "ok|ssh mux 0% packet loss"]
+        1 => ["ok|hema_proto proofs green", "ok|staging deploy approved", "ok|ssh mux 0% packet loss"]
+        2 => ["ok|hema_proto proofs green", "err|staging deploy rejected", "ok|ssh mux 0% packet loss"]
+        3 => ["run|fetching remote logs", "ok|latency p95 38ms", "err|packet loss spike 2%"]
+        _ => ["ok|ssh mux stable", "run|collecting trace corpus", "ok|wire dict trained", "err|rejected deploy rolled back"]
+    }
+}
+
+/// Varied unified-diff hunk texts anchored on the active trace file.
+priv fn trace_diff_lines(s: TraceState, file: str) -> Vec<str> {
+    let lines = Vec.new<str>()
+    lines.push("diff --git a/${file} b/${file}")
+    match (s.count + s.file_idx) % 4 {
+        0 => {
+            lines.push("@@ -18,3 +18,4 @@ fn encode_frame")
+            lines.push(" let flags = frame.flags")
+            lines.push("-let compressed = raw")
+            lines.push("+let compressed = lz4.compress_block_with_dict(raw, dict)?")
+        }
+        1 => {
+            lines.push("@@ -42,7 +44,9 @@ pub fn decode_frame")
+            lines.push("-let dict_bytes = std.bytes.of_str(HEMA_LZ4_DICT)")
+            lines.push("+let dict_bytes = std.bytes.of_str(dict)")
+            lines.push(" let base = dict_bytes.len()")
+        }
+        2 => {
+            lines.push("@@ -101,6 +103,8 @@ priv fn lz4_try_block_dict")
+            lines.push(" let out = lz4.compress_block_with_dict(src, dict)?")
+            lines.push("-return out")
+            lines.push("+return lz4.max_output_guard(out)")
+        }
+        _ => {
+            lines.push("@@ -7,4 +7,6 @@ pub struct Frame")
+            lines.push("+pub const FLAG_DICT_LZ4: u8 = 0x04")
+            lines.push("+pub const FLAG_COMPRESSED_LZ4: u8 = 0x02")
+            lines.push(" pub struct Frame {")
+        }
+    }
+    lines
+}
+
+/// `git status --short`-style rows for the ops-like trace scenes.
+priv fn trace_git_rows(s: TraceState) -> Vec<str> {
+    let all = trace_files()
+    let count = 5 + (s.sel % 5)
+    let rows = Vec.new<str>()
+    for i in 0..count {
+        let path = all[(s.file_idx + i) % all.len()]
+        let st = match (s.file_idx + i) % 4 {
+            0 => " M"
+            1 => "M "
+            2 => "??"
+            _ => "A "
+        }
+        rows.push("${st} ${path}")
+    }
+    rows
+}
+
+/// Diff lines for the ops-like trace scenes (file header + rotating hunks).
+priv fn trace_ops_diff(s: TraceState) -> Vec<str> {
+    let files = trace_files()
+    let path = files[s.file_idx % files.len()]
+    let lines = Vec.new<str>()
+    lines.push("diff --git a/${path} b/${path}")
+    match (s.count + s.sel) % 3 {
+        0 => {
+            lines.push("@@ -12,5 +12,7 @@ fn encode_frame")
+            lines.push("-let wire = encode_frame(frame, true)?")
+            lines.push("+let wire = encode_frame_with_dict(frame, true, dict)?")
+            lines.push(" std.sys.Stdio.write_out(wire)?")
+        }
+        1 => {
+            lines.push("@@ -30,4 +32,6 @@ fn draw_ops")
+            lines.push(" v.diff_view(\"git_diff\", active_file, s.diff_lines.clone())")
+            lines.push("-v.pty_pane(\"ops_sh\", \"Repo Shell\", 1)")
+            lines.push("+v.pty_pane(\"ops_sh\", \"Repo Shell\", stream_id)")
+        }
+        _ => {
+            lines.push("@@ -55,6 +57,8 @@ pub fn update")
+            lines.push(" match move msg {")
+            lines.push("-.NextFile => s.selected += 1")
+            lines.push("+.NextFile => if s.selected + 1 < s.files.len() { s.selected += 1 }")
+        }
+    }
+    lines
+}
+
+/// Varied workbench scene (same layout as the demo `draw`, richer text rotation).
+priv fn draw_trace(s: TraceState, mut v: hema.kit.View<Msg>) {
+    let inbox_items = trace_inbox(s)
+    let latency: Vec<u16> = [12u16, 15u16, 22u16, 19u16, 38u16, 24u16, (14 + (s.count % 25)).to_u16()]
+    let files = trace_files()
+    let file = files[s.file_idx % files.len()]
+    let diff_lines = trace_diff_lines(s, file)
+    v.col("root", .{ gap: 1 }) { mut v =>
+        v.text("banner", "HemaTUI v0.1 — Blood Terminal 2.0 Agent & Ops Workbench", .{ bold: true })
+        v.split_h("workspace", 3500) { mut v =>
+            v.panel("controls", "Controls & Inbox") { mut v =>
+                v.text("counter", "Ticks: ${s.count}", .{ bold: true })
+                v.button("inc", "Sample Metric (+1)", .Increment, true)
+                v.button("pal", if s.palette_open { "Close Palette" } else { "Open Palette" }, .TogglePalette)
+                v.status_inbox("inbox", "Status Inbox", move inbox_items)
+            }
+            v.col("main_pane", .{ gap: 1 }) { mut v =>
+                v.sparkline("lat", "SSH Frame Latency", move latency, "ms")
+                v.diff_view("diff", file, move diff_lines)
+                if s.deploy == .Pending {
+                    v.approval_card(
+                        "appr",
+                        hema.kit.ApprovalCardSpec {
+                            title: "Approve Canary Rollout",
+                            command: "blood run deploy --env staging --canary 25%",
+                            risk_badge: "MED",
+                        },
+                        .ApproveDeploy,
+                        .RejectDeploy,
+                    )
+                }
+                v.pty_pane("shell", "Remote Shell", 1)
+            }
+        }
+    }
+    if s.palette_open {
+        v.layer("palette", "Command Palette", 100, .Pop) { mut v =>
+            v.text("hint", "Spring-animated overlay (pkg/motion POP.enter)", .{ dim: true })
+            v.button("close", "Dismiss", .TogglePalette)
+        }
+    }
+}
+
+/// `hema_ops`-like scene: git status rows, rotating diff hunks and repo shell.
+priv fn draw_ops_trace(s: TraceState, mut v: hema.kit.View<Msg>) {
+    let rows = trace_git_rows(s)
+    let diff_lines = trace_ops_diff(s)
+    let activity: Vec<u16> = [4u16, 8u16, 12u16, 9u16, (rows.len() % 50 + 5).to_u16()]
+    let files = trace_files()
+    let active_file = files[s.file_idx % files.len()]
+    v.col("ops_root", .{ gap: 1 }) { mut v =>
+        v.text("ops_hdr", "HemaOps — Live Git Diff & Approval Console (${s.branch})", .{ bold: true })
+        v.split_h("ops_split", 3400) { mut v =>
+            v.panel("files_panel", "Changed Files (${rows.len()})") { mut v =>
+                v.row("nav_btns", .{ gap: 1 }) { mut v =>
+                    v.button("prev", "Prev", .TogglePalette)
+                    v.button("next", "Next", .Increment, true)
+                }
+                v.vlist("file_vlist", 0) { mut v =>
+                    for i in 0..rows.len() {
+                        let marker = if i == (s.sel % rows.len()) { "> " } else { "  " }
+                        let row_text = rows[i]
+                        v.text("f_${i}", "${marker}${row_text}", .{ bold: i == (s.sel % rows.len()) })
+                    }
+                }
+                v.status_inbox("ops_inbox", "Repo Status", ["ok|branch: ${s.branch}", "run|changed files: ${rows.len()}", "ok|git fsck clean"])
+            }
+            v.col("ops_main", .{ gap: 1 }) { mut v =>
+                v.sparkline("act", "Repo Activity", move activity, " files")
+                v.diff_view("git_diff", active_file, move diff_lines)
+                v.pty_pane("ops_sh", "Repo Shell", 1)
+            }
+        }
+    }
+}
+
+/// Accumulates consecutive SceneTree generations and encodes each minimal delta.
+priv struct TraceBuilder {
+    pub out: Vec<Vec<u8>>,
+    pub prev: hema.kernel.SceneTree,
+    pub gen: u64,
+}
+
+priv fn TraceBuilder.new() -> TraceBuilder {
+    TraceBuilder {
+        out: Vec.new<Vec<u8>>(),
+        prev: hema.kernel.SceneTree.new(),
+        gen: 0,
+    }
+}
+
+/// Restarts from an empty tree (fresh app session) without losing accumulated patches.
+priv fn TraceBuilder.reset(mut b: TraceBuilder) {
+    b.prev = hema.kernel.SceneTree.new()
+}
+
+/// Diffs `next` against the committed tree, appends the raw `encode_patch` payload
+/// and commits `next`. Patch encoding failures are unreachable for trace-sized
+/// payloads; they yield an empty payload that is skipped.
+priv fn TraceBuilder.commit_tree(mut b: TraceBuilder, move next: hema.kernel.SceneTree) {
+    b.gen += 1
+    let patch = hema.kernel.diff_trees(b.prev, next, b.gen)
+    let bytes = try { hema.proto.encode_patch(patch)? } catch {
+        hema.proto.WireError.Truncated
+        | hema.proto.WireError.InvalidChannel
+        | hema.proto.WireError.FrameTooLarge
+        | hema.proto.WireError.DecompressLimit
+        | hema.proto.WireError.CodecError
+        | hema.proto.WireError.InvalidTag => Vec.new<u8>()
+    }
+    if !bytes.is_empty() {
+        b.out.push(bytes)
+    }
+    b.prev = next
+}
+
+priv fn tree_of_state(s: State) -> hema.kernel.SceneTree {
+    let v = hema.kit.View.new<Msg>()
+    draw(s, mut v)
+    let (t, _) = v.finish()
+    t
+}
+
+priv fn tree_of_trace(s: TraceState) -> hema.kernel.SceneTree {
+    let v = hema.kit.View.new<Msg>()
+    draw_trace(s, mut v)
+    let (t, _) = v.finish()
+    t
+}
+
+priv fn tree_of_ops(s: TraceState) -> hema.kernel.SceneTree {
+    let v = hema.kit.View.new<Msg>()
+    draw_ops_trace(s, mut v)
+    let (t, _) = v.finish()
+    t
+}
+
+/// Builds the deterministic dictionary-training corpus: >= 150 uncompressed
+/// `hema.proto.encode_patch` payloads over a realistic workbench session —
+/// - Phase A: the real demo workbench (`draw`): initial tree, 60 counter ticks,
+///   palette open/close toggles, deploy Pending -> Approved and Pending -> Rejected,
+/// - Phase B: a trace workbench with varied inbox items, diff file names and hunks,
+/// - Phase C: `hema_ops`-like git scenes (status rows, rotating diff hunks).
+/// All trees go through the real `hema.kit.View` pipeline; no clocks, fully seeded.
+pub fn collect_trace_patches() -> Vec<Vec<u8>> {
+    let b = TraceBuilder.new()
+    let rng = TraceLcg.new(0x5eed2026)
+
+    // --- Phase A: the real demo workbench (apps/hema_demo/main.blood `draw`) ---
+    let s = State {}
+    b.commit_tree(tree_of_state(s))
+    for _ in 0..60u64 {
+        s.count += 1
+        b.commit_tree(tree_of_state(s))
+    }
+    for _ in 0..3u64 {
+        s.palette_open = true
+        b.commit_tree(tree_of_state(s))
+        s.count += 1
+        b.commit_tree(tree_of_state(s))
+        s.palette_open = false
+        b.commit_tree(tree_of_state(s))
+        s.count += 1
+        b.commit_tree(tree_of_state(s))
+    }
+    s.deploy = .Approved
+    b.commit_tree(tree_of_state(s))
+    for _ in 0..2u64 {
+        s.count += 1
+        b.commit_tree(tree_of_state(s))
+    }
+    s.deploy = .Pending
+    b.commit_tree(tree_of_state(s))
+    s.deploy = .Rejected
+    b.commit_tree(tree_of_state(s))
+    for _ in 0..2u64 {
+        s.count += 1
+        b.commit_tree(tree_of_state(s))
+    }
+    s.deploy = .Pending
+    b.commit_tree(tree_of_state(s))
+
+    // --- Phase B: trace workbench with varied inbox items, diff files & hunks ---
+    b.reset()
+    let t = TraceState {}
+    b.commit_tree(tree_of_trace(t))
+    for i in 0..42u64 {
+        t.count += 1 + rng.next() % 3
+        t.inbox_seed = rng.next() % 5
+        if i % 6 == 5 {
+            t.file_idx += 1
+        }
+        if i % 9 == 8 {
+            t.palette_open = !t.palette_open
+        }
+        if i % 11 == 10 {
+            t.deploy = if t.deploy == .Approved { .Rejected } else { .Approved }
+        }
+        b.commit_tree(tree_of_trace(t))
+    }
+
+    // --- Phase C: hema_ops-like git scenes ---
+    b.reset()
+    let o = TraceState {}
+    o.branch = "dict-training"
+    b.commit_tree(tree_of_ops(o))
+    for i in 0..34u64 {
+        o.sel = rng.next() % 8
+        if i % 5 == 4 {
+            o.file_idx += 1
+        }
+        if i % 8 == 7 {
+            o.count += 1
+        }
+        if i % 13 == 12 {
+            o.branch = if o.branch == "dict-training" { "feat/lz4-dict" } else { "dict-training" }
+        }
+        b.commit_tree(tree_of_ops(o))
+    }
+    b.out
+}
+
+/// Substring lengths harvested from the trace corpus.
+priv const TRACE_LENS: [u64; 7] = [8, 12, 16, 24, 32, 48, 64]
+
+/// Hard byte cap for the trained dictionary (target band 1024-2048).
+priv const DICT_MAX_BYTES: u64 = 2048
+
+/// Candidate token must be printable ASCII minus `"`, `\` and `$`: keeps the baked
+/// dictionary a plain, escaping-free string literal and drops binary framing noise.
+priv fn printable_ascii(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b < 0x20 || b > 0x7e || b == '"' || b == 0x5c || b == '$' {
+            return false
+        }
+    }
+    true
+}
+
+/// Harvests every-position substrings of the trace corpus and counts occurrences.
+priv fn harvest_counts(corpus: Vec<Vec<u8>>) -> std.Map<str, u64> {
+    let counts = std.Map.new<str, u64>()
+    for payload in corpus {
+        let n = payload.len()
+        if n < 8 {
+            continue
+        }
+        for i in 0..(n - 7) {
+            for len in TRACE_LENS {
+                let end = i + len
+                if end <= n {
+                    let sub = payload.slice(i, end)
+                    if printable_ascii(sub) {
+                        let tok = std.text.from_utf8_lossy(sub)
+                        let seen = try { counts.get(tok)? } catch { std.NotFound => 0u64 }
+                        counts.insert(tok, seen + 1)
+                    }
+                }
+            }
+        }
+    }
+    counts
+}
+
+/// Candidate score: `count * (len - 4)` — recurring long tokens win.
+priv fn cand_score(cand: str, count: u64) -> u64 {
+    count * (cand.len() - 4)
+}
+
+/// Total order for greedy selection: score desc, then longer, then lexicographic —
+/// keeps training deterministic regardless of `std.Map` iteration order.
+priv fn cand_cmp(a: (str, u64), b: (str, u64)) -> std.Ordering {
+    let sa = cand_score(a.0, a.1)
+    let sb = cand_score(b.0, b.1)
+    if sa > sb {
+        return .Less
+    }
+    if sa < sb {
+        return .Greater
+    }
+    if a.0.len() > b.0.len() {
+        return .Less
+    }
+    if a.0.len() < b.0.len() {
+        return .Greater
+    }
+    std.text.cmp(a.0, b.0)
+}
+
+/// Fraction (scaled by 5) of 8-byte chunks of `cand` already covered by `accepted`.
+/// Coverage >= 80% (`found * 5 >= n * 4`) means the token adds almost nothing new.
+priv fn chunk_coverage(cand: str, accepted: str) -> (u64, u64) {
+    let n = cand.len() / 8
+    if n == 0 {
+        return (0, 1)
+    }
+    let cand_bytes = std.bytes.of_str(cand)
+    let found: u64 = 0
+    for k in 0..n {
+        let chunk = std.text.from_utf8_lossy(cand_bytes.slice(k * 8, k * 8 + 8))
+        if std.text.contains(accepted, chunk) {
+            found += 1
+        }
+    }
+    (found, n)
+}
+
+/// Trains the shared static LZ4 external dictionary on a corpus of uncompressed
+/// `hema.proto.encode_patch` payloads (see `collect_trace_patches`):
+/// 1. harvest recurring (count >= 2) printable-ASCII substrings of lengths 8..64,
+/// 2. score each candidate as `count * (len - 4)`,
+/// 3. greedily accept best-scoring candidates that are not already contained in the
+///    accepted concatenation and overlap < 80% with it (8-byte chunk coverage),
+/// 4. concatenate with no separator up to `DICT_MAX_BYTES` (1024-2048 band),
+/// seeding the candidate set with the original hand-seeded `HEMA_LZ4_DICT_V0`
+/// (the pre-training `HEMA_LZ4_DICT` content) so the known-good tokens are never
+/// lost. Deterministic: no clocks, corpus + seed fully define the output, so
+/// re-training reproduces exactly the dictionary baked into `hema.proto`.
+pub fn train_dictionary(corpus: Vec<Vec<u8>>) -> str {
+    let counts = harvest_counts(corpus)
+    let entries = counts.entries()
+    let cands = Vec.with_capacity<(str, u64)>(entries.len() + 1)
+    for idx in 0..entries.len() {
+        if entries[idx].1 >= 2 {
+            cands.push(entries[idx].clone())
+        }
+    }
+    // Seed with the original hand-seeded dictionary; its count always sorts it first.
+    cands.push((HEMA_LZ4_DICT_V0, 4294967296))
+    cands.sort_by(cand_cmp)
+
+    let dict = std.text.Builder.new()
+    let accepted = ""
+    let dict_len: u64 = 0
+    for c in cands {
+        if dict_len >= DICT_MAX_BYTES {
+            break
+        }
+        let cand = c.0
+        let clen = cand.len()
+        if dict_len + clen > DICT_MAX_BYTES {
+            continue
+        }
+        if std.text.contains(accepted, cand) {
+            continue
+        }
+        let (found, n) = chunk_coverage(cand, accepted)
+        if found * 5 >= n * 4 {
+            continue
+        }
+        dict.push_str(cand)
+        accepted = std.text.concat(accepted, cand)
+        dict_len += clen
+    }
+    dict.finish()
+}

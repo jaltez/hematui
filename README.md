@@ -62,7 +62,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 # One-time per machine: dependency provenance receipts (required before any blood verb)
 blood pkg fetch
 
-# Run all 11 verification gates (check, lint, 51 tests incl. 3 formal proofs and a 200-trial
+# Run all 11 verification gates (check, lint, 53 tests incl. 3 formal proofs and a 200-trial
 # deterministic network simulation, native builds,
 # live two-process E2E IPC + PTY probe, headless GPU probe, WASM build + live Node/V8 E2E,
 # ui.web surface probe, real-ssh transport probe)
@@ -80,10 +80,10 @@ blood run hema.host.main -- connect user@host --jump bastion -- hema_demo --prot
 ```
 
 ### Verified Highlights (Blood `0.0.23`, CI on `ubuntu-24.04` / Clang 18)
-- **Wire efficiency**: `775B` initial 16-node workbench, `141B` metric delta, `191B` animated Command Palette delta, `302B` mobile `Control.Resume` catch-up delta (LZ4 + static UI dict) — printed by `hema_demo --snapshot` (gate 7).
+- **Wire efficiency**: `632B` initial 16-node workbench, `133B` metric delta, `191B` animated Command Palette delta, `294B` mobile `Control.Resume` catch-up delta (LZ4 + static UI dict, trained on real `ScenePatch` traces) — printed by `hema_demo --snapshot` (gate 7).
 - **Zero-jitter motion**: `pkg/motion` springs settle on client in `17` frames @ 60 fps with `0` animation bytes over SSH.
 - **Compact WASM**: `hema_host_web.wasm` builds via `wasm-ld` to **`1,802,012 B` raw / `646,007 B` gzipped** (including `hema.proto`, `pkg/lz4`, `pkg/vt`, `pkg/motion`, and `pkg/ui/web`); the exact size shifts by a few KB with the Clang version.
-- **Quality gate**: `blood check` green, `0` `blood lint` findings, `51/51` tests passing (including 3 exhaustive `pkg/verify` finite-state model-checking proofs and a 200-trial deterministic network simulation: 50–250 ms RTT, MTU fragmentation, PTY flood and an SSH drop recovered by `Control.Resume`), live two-process E2E (`gen=3`, `nodes=16`, `live_pty_echo=true`) and the V8/Node WASM ↔ WebSocket ↔ `hema_demo --proto` E2E with mobile reconnect (`resume=ok`).
+- **Quality gate**: `blood check` green, `0` `blood lint` findings, `53/53` tests passing (including 3 exhaustive `pkg/verify` finite-state model-checking proofs and a 200-trial deterministic network simulation: 50–250 ms RTT, MTU fragmentation, PTY flood and an SSH drop recovered by `Control.Resume`), live two-process E2E (`gen=3`, `nodes=16`, `live_pty_echo=true`) and the V8/Node WASM ↔ WebSocket ↔ `hema_demo --proto` E2E with mobile reconnect (`resume=ok`).
 - **CI**: [green on `main`](https://github.com/jaltez/hematui/actions) since 2026-12-29 (the initial commit's only run failed at gate 1 for missing provenance receipts).
 
 ---
