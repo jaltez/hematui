@@ -42,10 +42,10 @@ flowchart TD
 | `packages/hema_host_core` | `hema.host.core` | `caps: []` (Pure) | Client scene sync, `pkg/motion` 60–120 fps spring tracks, `ViewportProfile` + drawer state, and pure-Blood `pkg/vt` VT500/xterm emulation with styled ANSI/RGB rows + cursor |
 | `packages/hema_transport` | `hema.transport` | `[.Stdio, .Process, .Clock]` | In-band APC/`DA1` probe parser, fragmented `FrameStream` accumulator, and OS `ssh -T -e none` / local child-process pipe driver (zero unaudited crypto) |
 | `packages/hema_pty` | `hema.pty` | `[.Env, .Process]`, `pty` FFI | Bridges real OS pseudo-terminals (`pkg/pty`: POSIX PTY / Windows ConPTY) to `Channel.Pty` frames |
-| `packages/hema_fallback` | `hema.fallback` | `[.Env, .Stdio, .Tty]`, `tui` | Narrow-screen-aware `pkg/tui` fallback (Unicode block sparklines, colored diffs, approval cards, status inbox), interactive `tui.run` runner, plus tier-dispatched Kitty (`U+10EEEE`) & Sixel encoders |
+| `packages/hema_fallback` | `hema.fallback` | `[.Env, .Stdio, .Tty]`, `tui` | Narrow-screen-aware `pkg/tui` fallback (Unicode block sparklines, colored diffs, approval cards, status inbox), interactive `tui.run` runner, plus Kitty (`U+10EEEE`) & Sixel encoders (runtime tier dispatch pending) |
 | `packages/hema_app` | `hema.app` | App runtime | Reusable generic `AppServer<S, Msg>`, zero-flag `run_auto` negotiation, credit-muxed `serve_proto_with_live_pty`, and `run_classic_interactive` |
 | `apps/hema_host` | `hema.host` | Native GPU (`pkg/ui`) | Live `PoolTasks` + `ui.app.Runner` GPU Terminal 2.0 compositor (`Wide` desktop + `Compact` mobile drawer), `--exec`, `connect <user@host> -- <cmd>`, `--headless`, `--exec-probe` |
-| `apps/hema_host_web` | `hema.host.web` | 0-import WASM (`pkg/ui/web`) | Tier-2 cross-OS & mobile WebAssembly host (**630 KB gzipped**, 0 imports, 27 `@export` ABI symbols) + live canvas/PTY PWA (`apps/hema_host_web/pwa/`) |
+| `apps/hema_host_web` | `hema.host.web` | 0-import WASM (`pkg/ui/web`) | Tier-2 cross-OS & mobile WebAssembly host (**1.80 MB raw / 646 KB gzipped** in CI, 0 imports, 22 `@export` ABI symbols) + live canvas/PTY PWA (`apps/hema_host_web/pwa/`) |
 | `apps/hema_ws_bridge` | `hema.ws.bridge` | `[.Net, .Fs, .Process, ...]` | Zero-TLS pure-Blood RFC 6455 WebSocket-to-SSH/local bridge + static PWA server keeping remote sessions alive across mobile Wi-Fi↔5G reconnects |
 | `apps/hema_demo` | `hema.demo` | Workbench app | Agent & Ops Workbench showcasing live sparklines, diffs, approval cards, status inbox, animated command palette, continuous live PTY, `--auto`, `--interactive`, and `--proto` |
 | `apps/hema_ops` | `hema.ops` | Dogfood Git/Ops app | Live Git status & diff inspector with `pkg/fuzzy` Command Palette, `VListWindow`, approval card, and embedded repo shell (`--auto`, `--interactive`, `--proto`) |
@@ -54,11 +54,18 @@ flowchart TD
 
 ## Quickstart & Verification
 
+Prerequisites: Blood `0.0.23` (pinned in `workspace.blood`), Clang **16–19** with a matching `wasm-ld` (Clang ≥ 20 breaks Blood 0.0.23's `pkg/ui` C sources, see the [developer guide](docs/06-developer-guide.md#1-prerequisites)), and Node ≥ 22 for the WASM E2E gate.
+
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-# Run all 9 verification gates (check, lint, 31 tests + 3 formal proofs, native builds,
-# live two-process E2E IPC + PTY probe, headless GPU probe, WASM build + size check)
+# One-time per machine: dependency provenance receipts (required before any blood verb)
+blood pkg fetch
+
+# Run all 10 verification gates (check, lint, 41 tests incl. 3 formal proofs and a 200-trial
+# deterministic network simulation, native builds,
+# live two-process E2E IPC + PTY probe, headless GPU probe, WASM build + live Node/V8 E2E,
+# ui.web surface probe)
 ./scripts/verify-all.sh
 
 # Run the workbench interactively in your current terminal
@@ -69,11 +76,12 @@ blood run hema.host.main
 blood run hema.host.main -- connect user@host --jump bastion -- hema_demo --proto
 ```
 
-### Verified Highlights (Blood `0.0.23`)
-- **Wire efficiency**: `775B` initial 16-node workbench, `141B` metric delta, `191B` animated Command Palette delta, `302B` mobile `Control.Resume` catch-up delta (LZ4 + static UI dict).
+### Verified Highlights (Blood `0.0.23`, CI on `ubuntu-24.04` / Clang 18)
+- **Wire efficiency**: `775B` initial 16-node workbench, `141B` metric delta, `191B` animated Command Palette delta, `302B` mobile `Control.Resume` catch-up delta (LZ4 + static UI dict) — printed by `hema_demo --snapshot` (gate 7).
 - **Zero-jitter motion**: `pkg/motion` springs settle on client in `17` frames @ 60 fps with `0` animation bytes over SSH.
-- **Compact WASM**: `hema_host_web.wasm` builds cleanly via `wasm-ld` to **`663 KB` gzipped** (including `hema.proto`, `pkg/lz4`, `pkg/vt`, `pkg/motion`, and `pkg/ui/web`).
-- **Quality gate**: `blood check` green, `0` `blood lint` findings, `31/31` tests passing (including 3 exhaustive `pkg/verify` finite-state model-checking proofs).
+- **Compact WASM**: `hema_host_web.wasm` builds via `wasm-ld` to **`1,802,012 B` raw / `646,007 B` gzipped** (including `hema.proto`, `pkg/lz4`, `pkg/vt`, `pkg/motion`, and `pkg/ui/web`); the exact size shifts by a few KB with the Clang version.
+- **Quality gate**: `blood check` green, `0` `blood lint` findings, `41/41` tests passing (including 3 exhaustive `pkg/verify` finite-state model-checking proofs and a 200-trial deterministic network simulation: 50–250 ms RTT, MTU fragmentation, PTY flood and an SSH drop recovered by `Control.Resume`), live two-process E2E (`gen=3`, `nodes=16`, `live_pty_echo=true`) and the V8/Node WASM ↔ WebSocket ↔ `hema_demo --proto` E2E with mobile reconnect (`resume=ok`).
+- **CI**: [green on `main`](https://github.com/jaltez/hematui/actions) since 2026-12-29 (the initial commit's only run failed at gate 1 for missing provenance receipts).
 
 ---
 
@@ -84,7 +92,7 @@ blood run hema.host.main -- connect user@host --jump bastion -- hema_demo --prot
 | [00-seed-investigation.md](docs/00-seed-investigation.md) | Distilled research on terminal graphics protocols, SSH & `tmux` constraints, retained-mode Terminal 2.0 design, and Blood vs. Rust tradeoffs |
 | [01-architecture.md](docs/01-architecture.md) | All-Blood layered architecture, Blood package mapping, verification strategy, and guardrails |
 | [02-protocol-spec.md](docs/02-protocol-spec.md) | `HemaProto v0.1` wire specification: handshake, 8-byte mux framing, LZ4 dictionary deltas, closed primitives, `Control.Resume`, and fallback matrix |
-| [03-roadmap.md](docs/03-roadmap.md) | Phased engineering roadmap (Phases 0–5) with milestones and verification gates |
-| [04-initial-scaffold-plan.md](docs/04-initial-scaffold-plan.md) | Initial scaffold plan & milestone status checklist |
+| [03-roadmap.md](docs/03-roadmap.md) | Phased engineering roadmap (Phases 0–5) with milestones and verification gates, plus a per-phase **status** and the precise list of open items |
+| [04-initial-scaffold-plan.md](docs/04-initial-scaffold-plan.md) | Initial scaffold plan & milestone status checklist (complete; kept as historical record) |
 | [05-mobile-and-resumability.md](docs/05-mobile-and-resumability.md) | Mobile SSH compatibility (Termux, Moshi, Herdr), Scene-Graph SSP resumption, responsive multi-client viewports, and 3-tier mobile rollout |
 | [06-developer-guide.md](docs/06-developer-guide.md) | Hands-on guide to building and running HemaTUI apps in Blood + measured benchmarks |

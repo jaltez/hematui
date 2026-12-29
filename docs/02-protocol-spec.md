@@ -83,7 +83,7 @@ Once `HemaActive` is negotiated, all traffic over `stdin`/`stdout` consists of l
 
 ## 3. Closed Scene-Graph Primitive Catalog (v0.1)
 
-To avoid rebuilding a browser while covering rich developer/OS-style TUIs, v0.1 defines **10 core node kinds**:
+To avoid rebuilding a browser while covering rich developer/OS-style TUIs, v0.1 defines **13 core node kinds** (`hema.proto.NodeKind`, ids `0..=12`):
 
 | Node Kind | Purpose | Key Properties |
 |---|---|---|
@@ -95,8 +95,13 @@ To avoid rebuilding a browser while covering rich developer/OS-style TUIs, v0.1 
 | `Input` | Native-IME text / code input field | `value`, `placeholder`, `selection`, `multiline`, `masked` (password), `syntax_lang` (optional) |
 | `VList` | Virtualized high-volume list/table | `total_count`, `item_height` (fixed or estimated), `overscan`, mounted child slice; client scrolls locally and requests new window ranges on demand |
 | `Canvas` | Retained 2D vector / plot surface | Compact vector command list (`MoveTo`, `LineTo`, `QuadTo`, `CubicTo`, `Rect`, `Circle`, `Text`, `Fill`, `Stroke`, `Clip`) + optional local pan/zoom flag |
-| `Media` | Raster image / SVG asset reference | `asset_id`, `fit` (contain/cover/pixel), `tint`, `alt_text` |
-| `PtyPane` | Embedded classic VT100/xterm terminal | `pty_stream_id`, `theme`, `font_size`, `scrollback_limit` — rendered locally by `pkg/ui/terminal` + `pkg/vt` |
+| `Media` | Raster image / SVG asset reference | `asset_id`, `fit` (contain/cover/pixel), `tint`, `alt_text` — *reserved in v0.1: rendered as a labelled placeholder until `Channel.Assets` carries content* |
+| `PtyPane` | Embedded classic VT100/xterm terminal | `pty_stream_id`, `theme`, `font_size`, `scrollback_limit` — rendered locally by `pkg/vt` |
+| `DiffView` | Structured unified diff hunk viewer | `title`, `lines` (prefix-tagged `@@`/` `/`-`/`+`) |
+| `ApprovalCard` | Structured confirmation / permission card | `title`, `command`, `risk_badge`, primary `action_id` (approve) + `secondary_action_id` (reject) |
+| `StatusInbox` | Notification / background-task stream | `title`, `lines` as `ok|…` / `run|…` / `err|…` tagged items |
+
+> **v0.1 wire shape (as implemented).** Every `SceneNode` carries one flat `NodeProps` struct — `title`, `text`, `badge`, `action_id`, `secondary_action_id`, `dir`, `gap`, `pad`, `z_index`, `split_ratio_bp`, `selected`, `disabled`, `bold`, `dim`, `border`, `enter_motion`, `pty_stream_id`, `series: Vec<u16>` (`MAX_SERIES_LEN` 256), `lines: Vec<str>` (`MAX_LINES_LEN` 512) — rather than per-kind property bags. Richer per-kind props, style interning and bitmask partial updates remain design targets.
 
 ---
 
@@ -104,6 +109,8 @@ To avoid rebuilding a browser while covering rich developer/OS-style TUIs, v0.1 
 
 ### Atomic `ScenePatch` Operations
 Each committed `Scene` update carries a generation `gen` and a compact list of operations:
+
+> **v0.1 wire shape (as implemented).** `PatchOp = Create(SceneNode) | Update(SceneNode) | Remove(NodeId) | Animate { id, preset, delay_ms }` with `MotionPreset = Instant | Pop | Snap | Glide | Crisp | Exit`; the structural differ emits whole-node `Update`s; re-parenting changes the path-hashed `NodeId` and therefore appears as `Remove` + `Create`, and reordering under the same parent is an `Update`. The following richer op set is the design target:
 - `UpsertStyle(style_id, StyleDef)` / `DropStyle(style_id)` (deduplicated style interning)
 - `CreateNode(node_id, kind, parent_id, index, props)`
 - `UpdateProps(node_id, prop_mask, changed_props)` (bitmask-encoded partial updates)

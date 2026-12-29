@@ -17,6 +17,35 @@ flowchart LR
 
 ---
 
+## Status (as of 2026-12-29)
+
+Everything in Phases 0–5 that CI can exercise is implemented and green (`./scripts/verify-all.sh`, 10 gates, 41 tests). What remains is listed per phase below and spelled out under *Open Items*.
+
+| Phase | State | Evidence / notes |
+|---|---|---|
+| 0 | ✅ Done | `toolchain: "0.0.23"` pinned in `workspace.blood`; CI green on `main` since `3dc8cd0` (the initial commit's run failed at gate 1 on missing dependency receipts). |
+| 1 | ✅ Done | 3 exhaustive `pkg/verify` proofs (handshake, mux credit/priority, resumable session) + `std.Tape` property tests; `hema.proto` is `caps: []` with zero FFI. |
+| 2 | ✅ Done | Interactive `tui.run` runner (`hema_fallback/runner.blood`), narrow-screen stacking, Kitty `U+10EEEE` + Sixel encoders (`hema_fallback/pixel_proto.blood`). |
+| 3 | ✅ Done | `apps/hema_host` (`--exec`, `--headless` Wide/Compact); live two-process loopback E2E is gate 5. |
+| 4 | 🟡 Shipped, verification partial | SSH driver, `Channel.Pty`, `pkg/vt` panes and primary-controller `WinSize` gating (`hema_kernel/session.blood`) are in; a deterministic discrete-event network simulation (50–250 ms RTT, fragmentation, PTY flood, SSH drop → `Control.Resume`) runs as a 200-trial property test (`hema_transport/sim_tests.blood`). **Open:** the exit gate on a real remote `ssh` server. |
+| 5 | 🟡 Mostly done | WASM PWA, WebSocket↔SSH bridge, `Control.Resume`, independent multi-client viewports, `DiffView`/`ApprovalCard`/`StatusInbox`, developer guide. **Open:** `MediaPreview`, v1 dictionary training, Phase 6 evaluation. |
+| 6 | ⬜ Not started | By design (post-v1). |
+
+### Open Items
+
+1. **Deterministic network simulation behind an I/O seam (Phase 4, optional follow-up).** The discrete-event simulation exists (`hema_transport/sim_tests.blood`: `verify.property` over the pure `hema.proto.MuxState`, `hema.transport.FrameStream` and `hema.kernel.SessionServer` state machines; 200 seeded trials, replayable with `blood test --replay TOKEN`). It does **not** exercise the live runtime (`hema.app.serve_proto_with_live_pty`, `hema.transport` OS pipes, `PoolTasks`), because those use real OS services that `blood test --engine vm` refuses. Covering them deterministically means abstracting the pipe/PTY reader/writer behind a service so `std.tasks.Tasks.Deterministic` + `std.sim.ClockCtrl` (available in Blood 0.0.23) can drive virtual time.
+2. **Kitty/Sixel runtime dispatch (Phase 5).** The encoders and the tier selector exist and are unit-tested (`hema_fallback/pixel_proto.blood`: `encode_kitty_rgb_upload`, `encode_kitty_placeholder_grid`, `encode_sixel_sparkline`, `render_sparkline_for_tier`), and `hema.transport.parse_probe_reply` recognises Kitty/Sixel `DA1` replies, but `hema_fallback.render_scene` always renders `Canvas` as Unicode sparklines. Wiring the `RenderTier` through `run_auto` → `run_classic_interactive` → `render_scene` also needs a raw escape passthrough in the `pkg/tui` runner (the upload command must bypass the cell grid) and manual verification in Kitty/Ghostty, Windows Terminal ≥ 1.22 and inside `tmux`.
+3. **`MediaPreview` (Phase 5).** `NodeKind.Media` (id 8) is reserved in `hema.proto` but is a placeholder on all three backends (`apps/hema_host/render.blood` → `"[Media Asset]"`, `apps/hema_host_web/web_host.blood` → `"[Media]"`, `packages/hema_fallback/fallback.blood` → `"[media]"`). `NodeProps` carries no asset fields and `Channel.Assets` (id 4) is credit-controlled in `MuxState` but transports no bytes (`hema_app` ignores it). Needed: `asset_id`/`fit`/`alt_text` props, content-addressed byte transport over `Channel.Assets` with the 1 MiB frame budget, decoders + Kitty/Sixel/Web renderers, and pinch-zoom/pan state in `hema.host.core`.
+4. **v1 dictionary training (Phase 5).** `HEMA_LZ4_DICT` (`hema_proto/frame.blood`) is hand-seeded with recurring UI strings; train it on real `ScenePatch` traces and benchmark.
+5. **Phase 4 exit gate on real SSH (manual).** Run `hema_host connect <user@host> -- hema_demo --proto` against a remote Linux server with an interactive embedded shell and verify < 10 KB/s idle/interaction bandwidth. CI only covers the local child-process and WebSocket bridge paths.
+6. **Phase 6 evaluation.** Native iOS/Android shells, sandboxed WASM micro-modules, Python/Rust remote SDKs.
+
+### Toolchain Notes
+
+- Blood `0.0.23` is incompatible with Clang ≥ 20 (`-fno-gnu-inline-asm` breaks `pkg/ui`'s C sources); use Clang 16–19 with a matching `wasm-ld`. Node ≥ 22 is required by the WASM E2E gate. Details in [06-developer-guide.md](06-developer-guide.md#1-prerequisites).
+
+---
+
 ## Phase 0 — Toolchain, Workspace & Guardrails
 **Goal:** Establish a reproducible Blood development environment and clean multi-package workspace structure.
 

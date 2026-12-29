@@ -56,7 +56,7 @@ HemaTUI closes that gap at the kit/protocol layer by standardizing canonical hig
 - **`DiffView`**: Structured unified/side-by-side hunk viewer (side-by-side on desktop `Wide`, compact stacked diff with swipeable hunks on mobile `Compact`, clean colored diff in ANSI fallback).
 - **`ApprovalCard`**: Structured confirmation/permission card (summary, command/diff preview, primary Approve / Reject / Edit actions—usable with keyboard chords on desktop or thumb tap on mobile).
 - **`StatusInbox`**: Structured notification/task stream for background agents and long-running jobs (replacing ad-hoc `OSC 7501` side-channels).
-- **`MediaPreview`**: Content-addressed image/diagram/SVG preview with local pinch-zoom/pan.
+- **`MediaPreview`**: Content-addressed image/diagram/SVG preview with local pinch-zoom/pan. *(Planned — in v0.1 `NodeKind.Media` is a placeholder on every backend and `Channel.Assets` byte transport is not wired yet; see [03-roadmap.md](03-roadmap.md#open-items).)*
 
 Any remote CLI declaring these via `hema-kit` automatically gets native UX across desktop, mobile PWA, and future native mobile clients—with zero terminal scraping.
 

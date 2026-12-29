@@ -1,28 +1,31 @@
 # Initial Scaffold Plan (Phase 0 → Phase 1 Vertical Slice)
 
-This document details the exact, concrete steps to go from the current empty repository root (`hematui/`) to a compiling, verified Blood workspace with the initial `hema-proto` and `hema-kernel` scaffolding in place.
+> **Status (2026-12-29): complete.** Every step below landed in the initial commit `ed87464` (2026-12-26), and CI has been green since `3dc8cd0` (2026-12-29). This document is kept as the historical record of the scaffold; the file layout it sketches (`src/`, `tests/`) was flattened into package-root modules, and the current API lives in [06-developer-guide.md](06-developer-guide.md). Open work is tracked in [03-roadmap.md](03-roadmap.md#status-as-of-2026-12-29).
+
+This document details the exact, concrete steps that took the empty repository root (`hematui/`) to a compiling, verified Blood workspace with the initial `hema-proto` and `hema-kernel` scaffolding in place.
 
 ---
 
 ## Step 1 — Install & Verify the Blood Toolchain
 
-Blood is not yet installed on this host. Install the latest pre-alpha toolchain and verify prerequisites (`glibc 2.27+`, `clang 16+`, optional `wasm-ld` for Phase 5):
+Install the pinned pre-alpha toolchain and verify prerequisites (`glibc 2.27+`, `clang 16+` (≤ 19 with Blood 0.0.23), optional `wasm-ld` for Phase 5):
 
 ```sh
 # 1. Verify system prerequisites
 clang --version
 ldd --version | head -n 1
 
-# 2. Install Blood (official installer)
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+# 2. Install Blood (official installer, pinned version)
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.23
 export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch
 
 # 3. Record exact compiler version for pinning
 blood --version
 ```
 
 > [!IMPORTANT]
-> Pin the exact Blood version installed here (e.g., in `.blood-version` / workspace docs) so upstream pre-alpha breaking changes never break builds unexpectedly.
+> The compiler version is pinned via `toolchain: "0.0.23"` in `workspace.blood`, so upstream pre-alpha breaking changes never break builds unexpectedly.
 
 ---
 
@@ -144,4 +147,6 @@ Expected result at the end of this initial scaffold:
 - [x] Scaffold `packages/hema_proto` with LZ4 binary framing, `ScenePatch` codec, handshake & mux state machines, property tests, and exhaustive `pkg/verify` proofs
 - [x] Scaffold `packages/hema_kernel`, `packages/hema_kit`, `packages/hema_host_core`, `packages/hema_fallback`, and `apps/hema_demo`
 - [x] Run `blood check && blood lint && blood test && blood run hema.demo.main` to confirm green dual-pipeline vertical slice
-- [ ] Next: Interactive `tui.run` event loop in `hema_fallback` + native GPU `apps/hema_host` on `pkg/ui` (Phase 3)
+- [x] Interactive `tui.run` event loop in `hema_fallback` (`runner.blood`) + native GPU `apps/hema_host` on `pkg/ui` (Phase 3)
+- [x] CI green on `main` (`.github/workflows/ci.yml` runs `scripts/verify-all.sh`, which now performs `blood pkg fetch` first)
+- [ ] Next: the open Phase 4–5 items listed in [03-roadmap.md](03-roadmap.md#status-as-of-2026-12-29)

@@ -11,12 +11,21 @@ HemaTUI lets you write one pure Elm-style Blood application (`State` + `Msg` + `
 
 ```sh
 # Install Blood 0.0.23+ (pinned in workspace.blood)
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.23
 export PATH="$HOME/.blood/bin:$PATH"
 
-# Linux requires Clang 16+ and lld (for native & wasm-ld builds)
+# Linux requires Clang 16+ and a wasm-ld matching your Clang's major version
 sudo apt install clang lld
+
+# Dependency provenance receipts: `blood check` (and every other verb) refuses to run without them
+blood pkg fetch
 ```
+
+Toolchain notes (verified on Blood `0.0.23`):
+- **Clang 16–19 only.** Blood 0.0.23 passes `-fno-gnu-inline-asm` when compiling C. Clang ≤ 19 ignores the unknown flag; Clang ≥ 20 honours it and `pkg/ui`'s own `__asm__(...)` dependency-list macros fail to compile (`GNU-style inline assembly is disabled`), which makes every test touching `pkg/ui` "refused". CI uses Ubuntu 24.04's Clang 18.
+- **`wasm-ld` must match your Clang.** A mismatch fails the WASM link with `Opaque pointers are only supported in -opaque-pointers mode`; point `BLOOD_WASM_LD` at the matching linker (e.g. `/usr/lib/llvm-<N>/bin/wasm-ld`).
+- **Node ≥ 22** for `scripts/verify-wasm-e2e.mjs` (gate 9): `ui_web_js/abi.js` is a browser ES module without a `package.json`, and Node only auto-detects ESM syntax in `.js` files since v22.7.
+- `BLOOD_CC` overrides the C compiler used for FFI sources.
 
 ---
 
@@ -81,20 +90,22 @@ Wire `main()` using `hema.app.serve_proto_stdio` (for Terminal 2.0 / SSH) and `h
 
 ## 3. Running & Verifying the Workspace
 
-### Run the full 9-gate verification suite
+### Run the full 10-gate verification suite
 ```sh
 ./scripts/verify-all.sh
 ```
-This runs:
-1. `blood check` across all 11 workspace packages
+This runs (CI executes exactly the same script on `ubuntu-24.04`):
+0. `blood pkg fetch` — verifies dependency provenance receipts for `package.lock` (required on any fresh machine)
+1. `blood check` across all 13 workspace packages (8 `packages/` + 5 `apps/`)
 2. `blood lint` (0 findings gate)
-3. `blood test` (unit tests, `verify.property` fuzzing, 3 exhaustive `pkg/verify` finite-state proofs, live OS pipes, live OS PTY, headless `pkg/ui` GPU renders, and `pkg/ui/web` 12-plane WASM surface tests)
-4. Native builds (`hema_demo` and `hema_host`)
-5. **Live two-process E2E IPC + PTY probe**: `hema_host --exec-probe hema_demo --proto`
+3. `blood test` — 41 tests: unit tests, `std.Tape` property fuzzing, 3 exhaustive `pkg/verify` finite-state proofs, a 200-trial deterministic discrete-event network simulation (`hema_transport/sim_tests.blood`: 50–250 ms RTT, MTU fragmentation, PTY flood, SSH drop → `Control.Resume`), live OS pipes, live OS PTY, live TCP WebSocket, headless `pkg/ui` GPU renders, and `pkg/ui/web` 12-plane WASM surface tests
+4. Native builds (`hema_demo`, `hema_ops`, `hema_host` and `hema_ws_bridge`)
+5. **Live two-process E2E IPC + PTY probe**: `hema_host --exec-probe hema_demo --proto`, plus a `hema_ops` console snapshot
 6. Headless GPU compositor probe on both `Wide` desktop and `Compact` mobile viewports
-7. Dual-pipeline workbench showcase
-8. Release WebAssembly build (`wasm32-wasip1 --release`) + gzip size report
-9. Native `ui.web` 12-plane surface probe
+7. Dual-pipeline workbench showcase (`hema_demo --snapshot`: prints the wire sizes below)
+8. Tier-2 Mobile/Cross-OS PWA build (`wasm32-unknown-unknown --emit cdylib --release` + `pkg/ui/web/js` bundle) with gzip size report
+9. **Live V8/Node E2E**: 0-import WASM PWA ↔ RFC 6455 WebSocket bridge ↔ `hema_demo --proto`, including a mobile Wi-Fi→5G reconnect with `Control.Resume` catch-up
+10. Native `ui.web` 12-plane surface probe (`blood run hema.host.web.main`)
 
 ### Interactive & Remote SSH Modes
 
@@ -108,8 +119,8 @@ blood run hema.host.main
 # 3. Connect hema-host to a remote server over standard system SSH (zero unaudited crypto)
 blood run hema.host.main -- connect user@server --jump bastion -- /path/to/hema_demo --proto
 
-# 4. Build the Tier-2 Mobile/Cross-OS WebAssembly PWA artifact
-blood build hema.host.web.main --target wasm32-wasip1 --release -o hema_host_web.wasm
+# 4. Build the Tier-2 Mobile/Cross-OS WebAssembly PWA artifact (dist dir defaults to /tmp/hematui-verify/pwa)
+scripts/build-pwa.sh
 ```
 
 ---
@@ -123,6 +134,9 @@ blood build hema.host.web.main --target wasm32-wasip1 --release -o hema_host_web
 | Spring-animated Command Palette open delta (`Channel.Scene`, LZ4 + dict) | **191 bytes** |
 | Mobile `Control.Resume` catch-up delta (`gen 1 → 3`, LZ4 + dict) | **302 bytes** |
 | Client-side `pkg/motion` `POP.enter` spring settle time | **17 frames @ 60 fps** (0 network bytes during animation) |
-| Live two-process E2E IPC (`hema_host --exec-probe` ↔ `hema_demo --proto` + live `pkg/pty` → `pkg/vt`) | **Pass** (`gen=3`, `nodes=16`, `pty_received=true`, exit `0`) |
-| `hema_host_web.wasm` (`--target wasm32-wasip1 --release`, full `hema.proto` + `pkg/lz4` + `pkg/vt` + `pkg/motion` + `pkg/ui/web`) | **1.81 MB raw / 663 KB gzipped** |
-| Workspace test suite (`blood test`) | **31 / 31 passed**, **0 lint findings** |
+| Live two-process E2E IPC (`hema_host --exec-probe` ↔ `hema_demo --proto` + live `pkg/pty` → `pkg/vt`) | **Pass** (`gen=3`, `nodes=16`, `live_pty_echo=true`, `exited_zero=true`) |
+| Live V8/Node E2E (`hema_host_web.wasm` ↔ `hema_ws_bridge` ↔ `hema_demo --proto` + reconnect) | **Pass** (`quads=18`, `runs=16`, `controls=8`, `gen=2`, `resume=ok`) |
+| `hema_host_web.wasm` (`wasm32-unknown-unknown --emit cdylib --release`, full `hema.proto` + `pkg/lz4` + `pkg/vt` + `pkg/motion` + `pkg/ui/web`) | **1,802,012 B raw / 646,007 B gzipped** (CI, Clang 18; `gzip -c` default level) |
+| Workspace test suite (`blood test`) | **41 / 41 passed**, **0 lint findings** |
+
+The wire sizes and the spring settle time are byte-for-byte identical on Clang 18 (CI) and Clang 20; the WASM size shifts by a few KB with the Clang version.
