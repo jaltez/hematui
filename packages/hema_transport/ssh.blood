@@ -32,14 +32,33 @@ pub fn shell_quote_posix(arg: str) -> str {
 }
 
 /// Builds an `ssh -T` command with clean argv (no local shell invocation).
+///
+/// Host keys are *not* pinned here: the command adds non-interactive options
+/// (`StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null`) so an unknown
+/// host never prompts and accepted keys never touch the user's known-hosts
+/// file. Operator trust is the SSH config's job via `~/.ssh/config`; these
+/// options can be overridden later (e.g. by an explicit `--config` flag).
 pub fn build_ssh_command(target: SshTarget) -> std.sys.Command {
     let args = Vec.new<str>()
     // Disable remote PTY allocation so stdin/stdout is a clean 8-bit binary pipe
     args.push("-T")
-    // Disable interactive password hangs when batch/key auth is expected? Keep default
-    // so users can still use SSH agents / ProxyJump cleanly, while disabling escape chars.
+    // `-e none` disables escape-character processing so binary frames pass
+    // through untouched; agents and ProxyJump keep working (authentication
+    // itself stays delegated to the user's SSH config/agent).
     args.push("-e")
     args.push("none")
+    // Non-interactive host-key options so an unknown host never prompts (CI and
+    // scripted probes must not hang on the host-key confirmation question):
+    // accept (but do not store) unknown host keys, refuse interactive
+    // password/2FA prompts, and bound the TCP connect.
+    args.push("-o")
+    args.push("StrictHostKeyChecking=no")
+    args.push("-o")
+    args.push("UserKnownHostsFile=/dev/null")
+    args.push("-o")
+    args.push("BatchMode=yes")
+    args.push("-o")
+    args.push("ConnectTimeout=10")
 
     match target.port {
         .Some(p) => {

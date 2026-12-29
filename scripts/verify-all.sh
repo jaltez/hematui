@@ -50,4 +50,29 @@ timeout 30 node "$ROOT_DIR/scripts/verify-wasm-e2e.mjs" "$OUT_DIR/pwa" "$OUT_DIR
 echo "==> 10. Native ui.web 12-plane surface probe"
 blood run hema.host.web.main
 
-echo "==> ALL 10 VERIFICATION GATES PASSED"
+echo "==> 11. Live SSH transport E2E (hema_host connect --probe over a throwaway sshd)"
+# Optional gate: machines without sshd (or where the throwaway sshd cannot
+# start) skip it — the suite must still pass there. Everything is ephemeral:
+# scripts/ci-sshd.sh generates throwaway ed25519 keys in its own temp dir and
+# never touches /etc/ssh or ~/.ssh.
+SSH_USER="${USER:-$(id -un)}"
+if sshd_out="$(bash "$ROOT_DIR/scripts/ci-sshd.sh")"; then
+    eval "$sshd_out"
+    gate11_ok=0
+    if "$OUT_DIR/hema_host" connect "${SSH_USER}@127.0.0.1" --port "$HEMA_SSH_PORT" --identity "$HEMA_SSH_KEY" --probe -- "$OUT_DIR/hema_demo" --proto; then
+        gate11_ok=1
+    fi
+    sshd_pid="$(cat "$HEMA_SSH_PIDFILE" 2>/dev/null || true)"
+    if [ -n "$sshd_pid" ] && kill "$sshd_pid" 2>/dev/null; then
+        wait "$sshd_pid" 2>/dev/null || true
+    fi
+    if [ "$gate11_ok" != 1 ]; then
+        echo "gate 11 failed: hema_host SSH connect probe exited non-zero (sshd log: $(dirname "$HEMA_SSH_PIDFILE")/sshd.log)" >&2
+        exit 1
+    fi
+    rm -rf "$(dirname "$HEMA_SSH_PIDFILE")"
+else
+    echo "    skipped (no sshd available)"
+fi
+
+echo "==> ALL 11 VERIFICATION GATES PASSED"

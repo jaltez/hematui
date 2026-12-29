@@ -62,10 +62,10 @@ export PATH="$HOME/.blood/bin:$PATH"
 # One-time per machine: dependency provenance receipts (required before any blood verb)
 blood pkg fetch
 
-# Run all 10 verification gates (check, lint, 48 tests incl. 3 formal proofs and a 200-trial
+# Run all 11 verification gates (check, lint, 48 tests incl. 3 formal proofs and a 200-trial
 # deterministic network simulation, native builds,
 # live two-process E2E IPC + PTY probe, headless GPU probe, WASM build + live Node/V8 E2E,
-# ui.web surface probe)
+# ui.web surface probe, real-ssh transport probe)
 ./scripts/verify-all.sh
 
 # Run the workbench interactively in your current terminal

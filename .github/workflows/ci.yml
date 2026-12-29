@@ -20,7 +20,7 @@ jobs:
       - name: Install Clang & LLD (wasm-ld) matching the runner's LLVM
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld
+          sudo apt-get install -y -qq clang lld openssh-server
 
       # Node >= 22 is required by scripts/verify-wasm-e2e.mjs: `ui_web_js/abi.js` is a browser
       # ES module without a package.json, and Node only auto-detects ESM in `.js` since v22.7.

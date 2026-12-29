@@ -19,7 +19,7 @@ flowchart LR
 
 ## Status (as of 2026-12-29)
 
-Everything in Phases 0–5 that CI can exercise is implemented and green (`./scripts/verify-all.sh`, 10 gates, 48 tests). What remains is listed per phase below and spelled out under *Open Items*.
+Everything in Phases 0–5 that CI can exercise is implemented and green (`./scripts/verify-all.sh`, 11 gates, 48 tests). What remains is listed per phase below and spelled out under *Open Items*.
 
 | Phase | State | Evidence / notes |
 |---|---|---|
@@ -37,7 +37,7 @@ Everything in Phases 0–5 that CI can exercise is implemented and green (`./scr
 2. **Kitty/Sixel runtime dispatch (Phase 5).** The encoders and the tier selector exist and are unit-tested (`hema_fallback/pixel_proto.blood`: `encode_kitty_rgb_upload`, `encode_kitty_placeholder_grid`, `encode_sixel_sparkline`, `render_sparkline_for_tier`), and `hema.transport.parse_probe_reply` recognises Kitty/Sixel `DA1` replies, but `hema_fallback.render_scene` always renders `Canvas` as Unicode sparklines. Wiring the `RenderTier` through `run_auto` → `run_classic_interactive` → `render_scene` also needs a raw escape passthrough in the `pkg/tui` runner (the upload command must bypass the cell grid) and manual verification in Kitty/Ghostty, Windows Terminal ≥ 1.22 and inside `tmux`.
 3. **`MediaPreview` beyond the native host (Phase 5).** v0.1 landed (protocol v2): `hema.kit.media_preview` + `hema.app.register_asset`, hosts pull bytes with `Control.AssetRequest`, the app answers with credit-paced `Channel.Assets` chunks (`assets.blood`), `hema.host.core` reassembles them, and `hema-host` decodes with `pkg/image` and uploads a GPU image (`sync_images`). Still open: rendering on `hema-host-web` (blocked upstream — `pkg/ui/web` has no texture upload yet, so it shows `alt_text`), pixel rendering in classic terminals (depends on item 2), zoom/pan state in `hema.host.core`, moving decode off the UI thread, and SVG via `pkg/svg`.
 4. **v1 dictionary training (Phase 5).** `HEMA_LZ4_DICT` (`hema_proto/frame.blood`) is hand-seeded with recurring UI strings; train it on real `ScenePatch` traces and benchmark.
-5. **Phase 4 exit gate on real SSH (manual).** Run `hema_host connect <user@host> -- hema_demo --proto` against a remote Linux server with an interactive embedded shell and verify < 10 KB/s idle/interaction bandwidth. CI only covers the local child-process and WebSocket bridge paths.
+5. **Phase 4 exit gate on real SSH (bandwidth measurement manual).** The ssh driver is now exercised in CI against a throwaway sshd (gate 11: `scripts/ci-sshd.sh` boots an ephemeral sshd on 127.0.0.1 and `hema_host connect --probe` drives `hema_demo --proto` through the real system `ssh` transport). What remains manual: running `hema_host connect <user@host> -- hema_demo --proto` against a real remote Linux server with an interactive embedded shell and measuring the < 10 KB/s idle/interaction bandwidth.
 6. **Phase 6 evaluation.** Native iOS/Android shells, sandboxed WASM micro-modules, Python/Rust remote SDKs.
 
 ### Toolchain Notes
