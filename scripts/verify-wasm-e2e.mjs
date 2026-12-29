@@ -23,6 +23,14 @@ if (!pwaDir || !bridgeBin || !demoBin) {
   process.exit(2)
 }
 
+// `ui_web_js/abi.js` is a browser ES module without a package.json. Node only auto-detects
+// ESM syntax in `.js` files since v22.7, so fail fast with a clear message on older Node.
+const nodeMajor = Number(process.versions.node.split('.')[0])
+if (nodeMajor < 22) {
+  console.error(`Node >= 22 required to import ui_web_js/abi.js (found ${process.versions.node})`)
+  process.exit(2)
+}
+
 const { ABI_VERSION, HEADER_BYTES, HEADER_WORDS, HEADER, STRIDE, A11Y, EV, A11Y_ACT } = await import(
   path.join(pwaDir, 'ui_web_js', 'abi.js')
 )

@@ -5,23 +5,34 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     name: Blood Check, Lint, Formal Proofs, Native & WASM E2E
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Install Clang, LLD (wasm-ld) & Node
+      - name: Install Clang & LLD (wasm-ld) matching the runner's LLVM
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld nodejs
+          sudo apt-get install -y -qq clang lld
 
-      - name: Install Blood 0.0.23
+      # Node >= 22 is required by scripts/verify-wasm-e2e.mjs: `ui_web_js/abi.js` is a browser
+      # ES module without a package.json, and Node only auto-detects ESM in `.js` since v22.7.
+      - name: Install Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install Blood 0.0.23 (pinned in workspace.blood)
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          sh install.sh --version 0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Run Full 10-Stage Verification Suite
