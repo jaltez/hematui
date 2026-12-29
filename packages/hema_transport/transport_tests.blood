@@ -21,23 +21,41 @@ test "build_ssh_command constructs safe argv with ProxyJump and POSIX quoting" {
     assert cmd.args[0] == "-T"
     assert cmd.args[1] == "-e"
     assert cmd.args[2] == "none"
-    assert cmd.args[3] == "-o"
-    assert cmd.args[4] == "StrictHostKeyChecking=no"
-    assert cmd.args[5] == "-o"
-    assert cmd.args[6] == "UserKnownHostsFile=/dev/null"
-    assert cmd.args[7] == "-o"
-    assert cmd.args[8] == "BatchMode=yes"
-    assert cmd.args[9] == "-o"
-    assert cmd.args[10] == "ConnectTimeout=10"
-    assert cmd.args[11] == "-p"
-    assert cmd.args[12] == "2222"
-    assert cmd.args[13] == "-J"
-    assert cmd.args[14] == "bastion.example.com"
-    assert cmd.args[15] == "-i"
-    assert cmd.args[16] == "/home/u/.ssh/id_ed25519"
-    assert cmd.args[17] == "--"
-    assert cmd.args[18] == "ops@prod.example.com"
-    assert cmd.args[19] == "'hema_demo' '--proto' 'hello '\\''world'\\'''"
+    // Default: OpenSSH's host-key policy applies untouched (no -o overrides).
+    assert cmd.args[3] == "-p"
+    assert cmd.args[4] == "2222"
+    assert cmd.args[5] == "-J"
+    assert cmd.args[6] == "bastion.example.com"
+    assert cmd.args[7] == "-i"
+    assert cmd.args[8] == "/home/u/.ssh/id_ed25519"
+    assert cmd.args[9] == "--"
+    assert cmd.args[10] == "ops@prod.example.com"
+    assert cmd.args[11] == "'hema_demo' '--proto' 'hello '\\''world'\\'''"
+    assert cmd.args.len() == 12
+
+    // Opt-in for throwaway hosts: non-interactive host-key options are inserted before -p.
+    let insecure = SshTarget {
+        destination: "ops@prod.example.com",
+        port: .Some(2222),
+        proxy_jump: .Some("bastion.example.com"),
+        identity_file: .Some("/home/u/.ssh/id_ed25519"),
+        remote_argv: ["hema_demo", "--proto", "hello 'world'"],
+        insecure_host_keys: true,
+    }
+    let cmd2 = build_ssh_command(insecure)
+    assert cmd2.args[3] == "-o"
+    assert cmd2.args[4] == "StrictHostKeyChecking=no"
+    assert cmd2.args[5] == "-o"
+    assert cmd2.args[6] == "UserKnownHostsFile=/dev/null"
+    assert cmd2.args[7] == "-o"
+    assert cmd2.args[8] == "BatchMode=yes"
+    assert cmd2.args[9] == "-o"
+    assert cmd2.args[10] == "ConnectTimeout=10"
+    assert cmd2.args[11] == "-p"
+    assert cmd2.args[12] == "2222"
+    assert cmd2.args[18] == "ops@prod.example.com"
+    assert cmd2.args[19] == "'hema_demo' '--proto' 'hello '\\''world'\\'''"
+    assert cmd2.args.len() == 20
 }
 
 test "property: FrameStream reassembles arbitrarily fragmented multi-frame SSH streams" {

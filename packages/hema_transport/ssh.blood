@@ -10,6 +10,10 @@ pub struct SshTarget {
     pub proxy_jump: Option<str> = .None,
     pub identity_file: Option<str> = .None,
     pub remote_argv: Vec<str>,
+    /// Opt-in (`hema_host connect --no-host-key-check`): accept unknown host keys without
+    /// prompting and without touching `known_hosts`. Only for throwaway hosts such as the
+    /// CI sshd; by default OpenSSH's host-key verification applies unchanged.
+    pub insecure_host_keys: bool = false,
 }
 
 /// POSIX single-quote escaping for safely joining remote argv tokens passed to `ssh`.
@@ -33,11 +37,9 @@ pub fn shell_quote_posix(arg: str) -> str {
 
 /// Builds an `ssh -T` command with clean argv (no local shell invocation).
 ///
-/// Host keys are *not* pinned here: the command adds non-interactive options
-/// (`StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null`) so an unknown
-/// host never prompts and accepted keys never touch the user's known-hosts
-/// file. Operator trust is the SSH config's job via `~/.ssh/config`; these
-/// options can be overridden later (e.g. by an explicit `--config` flag).
+/// Host-key policy stays OpenSSH's (known_hosts + ~/.ssh/config) unless the caller
+/// sets `insecure_host_keys`, which adds non-interactive options so an unknown host
+/// neither prompts nor is recorded — meant for throwaway hosts such as the CI sshd.
 pub fn build_ssh_command(target: SshTarget) -> std.sys.Command {
     let args = Vec.new<str>()
     // Disable remote PTY allocation so stdin/stdout is a clean 8-bit binary pipe
@@ -47,18 +49,18 @@ pub fn build_ssh_command(target: SshTarget) -> std.sys.Command {
     // itself stays delegated to the user's SSH config/agent).
     args.push("-e")
     args.push("none")
-    // Non-interactive host-key options so an unknown host never prompts (CI and
-    // scripted probes must not hang on the host-key confirmation question):
-    // accept (but do not store) unknown host keys, refuse interactive
-    // password/2FA prompts, and bound the TCP connect.
-    args.push("-o")
-    args.push("StrictHostKeyChecking=no")
-    args.push("-o")
-    args.push("UserKnownHostsFile=/dev/null")
-    args.push("-o")
-    args.push("BatchMode=yes")
-    args.push("-o")
-    args.push("ConnectTimeout=10")
+    if target.insecure_host_keys {
+        // Scripted probes must not hang on the host-key question: accept (but do not
+        // store) unknown host keys, refuse interactive password/2FA prompts, bound the connect.
+        args.push("-o")
+        args.push("StrictHostKeyChecking=no")
+        args.push("-o")
+        args.push("UserKnownHostsFile=/dev/null")
+        args.push("-o")
+        args.push("BatchMode=yes")
+        args.push("-o")
+        args.push("ConnectTimeout=10")
+    }
 
     match target.port {
         .Some(p) => {

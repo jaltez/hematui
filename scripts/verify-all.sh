@@ -59,7 +59,7 @@ SSH_USER="${USER:-$(id -un)}"
 if sshd_out="$(bash "$ROOT_DIR/scripts/ci-sshd.sh")"; then
     eval "$sshd_out"
     gate11_ok=0
-    if "$OUT_DIR/hema_host" connect "${SSH_USER}@127.0.0.1" --port "$HEMA_SSH_PORT" --identity "$HEMA_SSH_KEY" --probe -- "$OUT_DIR/hema_demo" --proto; then
+    if "$OUT_DIR/hema_host" connect "${SSH_USER}@127.0.0.1" --port "$HEMA_SSH_PORT" --identity "$HEMA_SSH_KEY" --no-host-key-check --probe -- "$OUT_DIR/hema_demo" --proto; then
         gate11_ok=1
     fi
     sshd_pid="$(cat "$HEMA_SSH_PIDFILE" 2>/dev/null || true)"

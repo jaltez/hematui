@@ -119,7 +119,7 @@ This runs (CI executes exactly the same script on `ubuntu-24.04`):
 8. Tier-2 Mobile/Cross-OS PWA build (`wasm32-unknown-unknown --emit cdylib --release` + `pkg/ui/web/js` bundle) with gzip size report
 9. **Live V8/Node E2E**: 0-import WASM PWA ↔ RFC 6455 WebSocket bridge ↔ `hema_demo --proto`, including a mobile Wi-Fi→5G reconnect with `Control.Resume` catch-up
 10. Native `ui.web` 12-plane surface probe (`blood run hema.host.web.main`)
-11. **Live SSH transport E2E**: `hema_host connect <user>@127.0.0.1 --port <P> --identity <key> --probe -- hema_demo --proto` against a throwaway sshd started by `scripts/ci-sshd.sh` (ephemeral ed25519 host/client keys in a fresh temp dir; never touches `/etc/ssh` or `~/.ssh`). Skipped automatically on machines without `sshd`
+11. **Live SSH transport E2E**: `hema_host connect <user>@127.0.0.1 --port <P> --identity <key> --no-host-key-check --probe -- hema_demo --proto` against a throwaway sshd started by `scripts/ci-sshd.sh` (ephemeral ed25519 host/client keys in a fresh temp dir; never touches `/etc/ssh` or `~/.ssh`). Skipped automatically on machines without `sshd`
 
 ### Interactive & Remote SSH Modes
 

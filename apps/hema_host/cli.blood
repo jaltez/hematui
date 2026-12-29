@@ -13,7 +13,7 @@ pub enum HostCommand {
 /// - `--headless`
 /// - `--exec <program> [args...]` (live native GPU window driving a local HemaProto app)
 /// - `--exec-probe <program> [args...]` (headless two-process E2E verification)
-/// - `connect <user@host> [--port P] [--jump J] [--identity PATH] [--probe] [-- <remote-cmd...>]`
+/// - `connect <user@host> [--port P] [--jump J] [--identity PATH] [--no-host-key-check] [--probe] [-- <remote-cmd...>]`
 pub fn parse_host_args(args: [str]) -> HostCommand {
     if args.is_empty() {
         return .OpenWindow
@@ -40,6 +40,7 @@ pub fn parse_host_args(args: [str]) -> HostCommand {
         let port: Option<u16> = .None
         let proxy_jump: Option<str> = .None
         let identity_file: Option<str> = .None
+        let insecure_host_keys = false
         let probe_only = false
         let remote_argv = Vec.new<str>()
         let in_remote = false
@@ -69,6 +70,10 @@ pub fn parse_host_args(args: [str]) -> HostCommand {
             } else if tok == "--probe" {
                 probe_only = true
                 i += 1
+            } else if tok == "--no-host-key-check" {
+                // Throwaway hosts only (e.g. the CI sshd): skip host-key prompts/known_hosts.
+                insecure_host_keys = true
+                i += 1
             } else {
                 remote_argv.push(tok.clone())
                 i += 1
@@ -81,6 +86,7 @@ pub fn parse_host_args(args: [str]) -> HostCommand {
                 proxy_jump,
                 identity_file,
                 remote_argv,
+                insecure_host_keys,
             },
             probe_only,
         }

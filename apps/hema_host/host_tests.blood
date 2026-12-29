@@ -71,6 +71,17 @@ test "parse_host_args parses connect SSH target with ProxyJump, port, identity, 
             assert target.remote_argv.len() == 2
             assert target.remote_argv[0] == "hema_demo"
             assert target.remote_argv[1] == "--proto"
+            // Host-key verification is the default; only the explicit flag opts out.
+            assert !target.insecure_host_keys
+        }
+        _ => assert false
+    }
+
+    match parse_host_args(["connect", "ops@ci", "--no-host-key-check", "--probe", "--", "hema_demo", "--proto"]) {
+        .ConnectSsh { target, probe_only } => {
+            assert target.insecure_host_keys
+            assert probe_only
+            assert target.remote_argv.len() == 2
         }
         _ => assert false
     }
