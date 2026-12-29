@@ -1,0 +1,371 @@
+namespace hema.transport
+
+// Deterministic discrete-event network simulation (roadmap Phase 4).
+//
+// Pure: built only from the pure state machines (`hema.proto.MuxState`, `FrameStream`,
+// `hema.kernel.SessionServer`) with no OS services. The campaign is seeded (200 trials in ~2 s
+// on the native engine); a failing trial shrinks and prints a `blood test --replay TOKEN`.
+// (`--engine vm` refuses this test: its 64 MiB byte cap is spent over the 200 trials.)
+// One app→host HemaProto link is modelled per trial:
+//
+//   app (SessionServer + credit/priority MuxState)
+//     │  frames split into 1..24-byte MTU chunks, every chunk pays a 50..250 ms RTT
+//     ▼
+//   host (FrameStream → decode → apply_patch)  ──WindowUpdate credits / Control.Resume──▶ app
+//
+//   * a PTY flood (3 enqueue attempts per tick) competes with Scene deltas for the same link,
+//   * UI "clicks" commit new generations into the SessionServer,
+//   * the SSH connection dies once at a drawn tick; everything in flight is lost, the host
+//     reconnects and sends Control.Resume { last_acked_gen }.
+//
+// Checked per trial:
+//   1. no starvation — every Scene delta reaches the host within 2·RTT + 24 ms despite the flood,
+//   2. no deadlock    — Pty credits keep circulating (flood bytes keep flowing),
+//   3. no corruption  — FrameStream never fails and delivers every frame intact,
+//   4. resumption     — after the drop the host converges to the app's tree and generation.
+
+/// One chunk in transit: a `[from..to]` window into `wires[idx]`, landing at `at`.
+/// `Copy`, so queueing a fragment never copies the wire itself.
+@derive(Copy)
+priv struct Flight {
+    at: u64,
+    idx: u64,
+    from: u64,
+    to: u64,
+}
+
+priv fn tree_set_eq(a: hema.kernel.SceneTree, b: hema.kernel.SceneTree) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for n in a.nodes {
+        match b.get_cloned(n.id) {
+            .Some(other) => if other != n { return false }
+            .None => return false
+        }
+    }
+    true
+}
+
+/// Small workbench scene whose shape changes with `clicks` so deltas are non-trivial.
+priv fn build_scene(clicks: u64) -> hema.kernel.SceneTree {
+    let b = hema.kernel.TreeBuilder.new()
+    let _ = b.open_container("root", .Box, hema.proto.NodeProps { dir: .Col, gap: 1 })
+    let _ = b.push_leaf("counter", .Text, hema.proto.NodeProps { text: "Ticks: ${clicks}", bold: true })
+    let _ = b.push_leaf("inc", .Button, hema.proto.NodeProps { text: "Sample Metric (+1)", action_id: .Some(hema.proto.ActionId.new(0)) })
+    let _ = b.push_leaf("shell", .PtyPane, hema.proto.NodeProps { title: "Remote Shell", pty_stream_id: 1 })
+    if clicks % 5 == 0 {
+        let _ = b.open_container("palette", .Layer, hema.proto.NodeProps { title: "Command Palette", z_index: 100, enter_motion: .Pop })
+        let _ = b.push_leaf("hint", .Text, hema.proto.NodeProps { text: "Spring-animated overlay", dim: true })
+        b.close_container()
+    }
+    b.close_container()
+    b.finish()
+}
+
+priv fn push_whole(mut wires: Vec<Vec<u8>>, mut q: Vec<Flight>, move wire: Vec<u8>, at: u64) {
+    let n = wire.len()
+    let idx = wires.len()
+    wires.push(move wire)
+    q.push(Flight { at, idx, from: 0, to: n })
+}
+
+test "deterministic network simulation: PTY flood + scene deltas under 50-250ms RTT, fragmentation, and an SSH drop recovered by Control.Resume" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let rtt = 50 + t.pick(201)
+        // The drop only happens once full round trips have completed (initial Pty credits are
+        // consumed at t≈0 and their grants return at 2·RTT), so the pre-drop phase is exercised.
+        let pre = 2 * rtt + 40
+        let drop_at = pre + t.pick(100)
+        let ticks = pre + 100 + rtt + 150
+        let client = hema.proto.ClientId.new(7)
+        let mobile = hema.proto.ViewportProfile.mobile(44, 24, 390, 844)
+
+        let server = hema.kernel.SessionServer.new(hema.proto.SessionId.new(42), 64)
+        let host_tree = hema.kernel.SceneTree.new()
+        let host_gen: u64 = 0
+
+        let mux = hema.proto.MuxState.new(2, 3)
+        let scene_q = Vec.new<Vec<u8>>()
+        let scene_gen = Vec.new<u64>()
+        let scene_gen_tick = Vec.new<u64>()
+        let pty_q = Vec.new<Vec<u8>>()
+        let wires = Vec.new<Vec<u8>>()
+        let whole = Vec.new<Flight>()
+        let to_host = Vec.new<Flight>()
+        let to_app = Vec.new<Flight>()
+        let stream = FrameStream.new()
+
+        // A Scene delta the mux could not admit yet (queue full) is held and retried,
+        // mirroring the writer loop in `hema.app.serve_proto_with_live_pty`.
+        let held: Option<Vec<u8>> = .None
+        let held_gen: u64 = 0
+        let held_tick: u64 = 0
+
+        let link_up = true
+        let resumed = false
+        let resume_acked = false
+        let was_delta = false
+        let ok = true
+        let clicks: u64 = 0
+        let scene_delivered: u64 = 0
+        let scene_latency_max: u64 = 0
+        let pty_delivered: u64 = 0
+        let pty_bytes: u64 = 0
+        let tick: u64 = 0
+
+        while tick < ticks + 3 * rtt && ok {
+            let live = tick < ticks
+
+            // 1. Host → app control messages arrive (credit grants, Control.Resume)
+            let i: u64 = 0
+            while i < to_app.len() && ok {
+                if to_app[i].at <= tick {
+                    let f = to_app[i]
+                    let _ = try { to_app.remove(i)? } catch { std.NotFound => Flight { at: 0, idx: 0, from: 0, to: 0 } }
+                    let msg = try { hema.proto.decode_control(wires[f.idx][f.from..f.to])? } catch {
+                        hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => {
+                            ok = false
+                            .Ping { seq: 0 }
+                        }
+                    }
+                    match msg {
+                        .WindowUpdate { channel, .. } => if channel == .Pty {
+                            mux = mux.step(.GrantPtyCredit) ?? mux
+                        }
+                        .Resume { client_id, last_acked_gen, viewport, .. } => {
+                            let (patch, delta) = server.attach_or_resume(client_id, last_acked_gen, viewport)
+                            resumed = true
+                            link_up = true
+                            push_whole(mut wires, mut whole, hema.proto.encode_frame(hema.proto.Frame {
+                                channel: .Control,
+                                flags: 0,
+                                stream_id: 0,
+                                payload: hema.proto.encode_control(.ResumeAck {
+                                    session_id: server.session_id,
+                                    current_gen: server.gen,
+                                    was_delta: delta,
+                                }),
+                            }, false)?, tick + rtt)
+                            held = .Some(hema.proto.encode_patch(patch)?)
+                            held_gen = patch.gen
+                            held_tick = tick
+                        }
+                        _ => {}
+                    }
+                } else {
+                    i += 1
+                }
+            }
+
+            // 2. The SSH connection dies: everything in flight is lost, both ends reset.
+            if tick == drop_at {
+                link_up = false
+                whole.clear()
+                to_host.clear()
+                to_app.clear()
+                scene_q.clear()
+                scene_gen.clear()
+                scene_gen_tick.clear()
+                pty_q.clear()
+                held = .None
+                mux = hema.proto.MuxState.new(2, 3)
+                stream.clear()
+                // The host reconnects (fresh TCP + SSH = one RTT) and immediately resumes.
+                push_whole(mut wires, mut to_app, hema.proto.encode_control(.Resume {
+                    session_id: server.session_id,
+                    client_id: client,
+                    last_acked_gen: host_gen,
+                    viewport: mobile,
+                }), tick + rtt)
+            }
+
+            // 3. Traffic. A held Scene delta always goes out before anything newer —
+            //    also during the drain phase, where a late Control.Resume lands.
+            if link_up {
+                if held.is_some() {
+                    match mux.step(.Enqueue(.Scene)) {
+                        .Some(m2) => {
+                            mux = m2
+                            match held {
+                                .Some(bytes) => {
+                                    scene_q.push(move bytes)
+                                    scene_gen.push(held_gen)
+                                    scene_gen_tick.push(held_tick)
+                                }
+                                .None => {}
+                            }
+                            held = .None
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            if live && link_up {
+                // UI clicks commit generations; while a delta is held the app is blocked on it.
+                if t.pick(6) == 0 && held.is_none() {
+                    clicks += 1
+                    let patch = server.commit(build_scene(clicks))
+                    match mux.step(.Enqueue(.Scene)) {
+                        .Some(m2) => {
+                            mux = m2
+                            scene_q.push(hema.proto.encode_patch(patch)?)
+                            scene_gen.push(patch.gen)
+                            scene_gen_tick.push(tick)
+                        }
+                        .None => {
+                            held = .Some(hema.proto.encode_patch(patch)?)
+                            held_gen = patch.gen
+                            held_tick = tick
+                        }
+                    }
+                }
+                // PTY flood: three enqueue attempts per tick, admitted while the queue has room.
+                for _ in 0..3u64 {
+                    match mux.step(.Enqueue(.Pty)) {
+                        .Some(m2) => {
+                            mux = m2
+                            let n = 16 + t.pick(48)
+                            let payload = Vec.with_capacity<u8>(n)
+                            for _ in 0..n {
+                                payload.push(t.pick(256).to_u8())
+                            }
+                            pty_q.push(move payload)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+
+            // 4. App mux drains up to two frames per tick (Control > Input > Scene > Pty > Assets).
+            if link_up {
+                let sends: u64 = 0
+                while sends < 2 {
+                    let next = mux.step(.SendNext)
+                    match next {
+                        .Some(m2) => {
+                            mux = m2
+                            match m2.last_sent {
+                                .Some(.Scene) => {
+                                    let payload = try { scene_q.remove(0)? } catch { std.NotFound => Vec.new<u8>() }
+                                    push_whole(mut wires, mut whole, hema.proto.encode_frame(hema.proto.Frame {
+                                        channel: .Scene,
+                                        flags: hema.proto.FLAG_COMMIT,
+                                        stream_id: 0,
+                                        payload,
+                                    }, true)?, tick + rtt)
+                                }
+                                .Some(.Pty) => {
+                                    let payload = try { pty_q.remove(0)? } catch { std.NotFound => Vec.new<u8>() }
+                                    push_whole(mut wires, mut whole, hema.proto.encode_frame(hema.proto.Frame {
+                                        channel: .Pty,
+                                        flags: 0,
+                                        stream_id: 1,
+                                        payload,
+                                    }, true)?, tick + rtt)
+                                }
+                                _ => {}
+                            }
+                            sends += 1
+                        }
+                        .None => break
+                    }
+                }
+                // Whole frames leave as 1..24-byte MTU chunks that all land one RTT later.
+                while whole.len() > 0 {
+                    let f = try { whole.remove(0)? } catch { std.NotFound => Flight { at: 0, idx: 0, from: 0, to: 0 } }
+                    let len = wires[f.idx].len()
+                    let pos: u64 = 0
+                    while pos < len {
+                        let step = 1 + t.pick(24)
+                        let end = if pos + step > len { len } else { pos + step }
+                        to_host.push(Flight { at: f.at, idx: f.idx, from: pos, to: end })
+                        pos = end
+                    }
+                }
+            }
+
+            // 5. App → host chunks arrive at the host's FrameStream.
+            if link_up {
+                let j: u64 = 0
+                while j < to_host.len() && ok {
+                    if to_host[j].at <= tick {
+                        let f = to_host[j]
+                        let _ = try { to_host.remove(j)? } catch { std.NotFound => Flight { at: 0, idx: 0, from: 0, to: 0 } }
+                        stream.push_bytes(wires[f.idx][f.from..f.to])
+                        let more = true
+                        while more && ok {
+                            let next: Option<hema.proto.Frame> = try { stream.next_frame()? } catch {
+                                hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => {
+                                    ok = false
+                                    .None
+                                }
+                            }
+                            match next {
+                                .Some(fr) => {
+                                    match fr.channel {
+                                        .Scene => {
+                                            let patch = try { hema.proto.decode_patch(fr.payload)? } catch {
+                                                hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => {
+                                                    ok = false
+                                                    hema.proto.ScenePatch { gen: 0, ops: Vec.new<hema.proto.PatchOp>() }
+                                                }
+                                            }
+                                            hema.kernel.apply_patch(mut host_tree, patch)
+                                            host_gen = patch.gen
+                                            scene_delivered += 1
+                                            let g: u64 = 0
+                                            while g < scene_gen.len() {
+                                                if scene_gen[g] == patch.gen {
+                                                    let enq = scene_gen_tick[g]
+                                                    let _ = try { scene_gen.remove(g)? } catch { std.NotFound => 0u64 }
+                                                    let _ = try { scene_gen_tick.remove(g)? } catch { std.NotFound => 0u64 }
+                                                    if tick - enq > scene_latency_max {
+                                                        scene_latency_max = tick - enq
+                                                    }
+                                                    break
+                                                }
+                                                g += 1
+                                            }
+                                        }
+                                        .Pty => {
+                                            pty_delivered += 1
+                                            pty_bytes += fr.payload.len()
+                                            // The host grants one credit back per Pty frame consumed.
+                                            push_whole(mut wires, mut to_app, hema.proto.encode_control(.WindowUpdate { channel: .Pty, stream_id: 1, credits: 1 }), tick + rtt)
+                                        }
+                                        .Control => {
+                                            let ack = try { hema.proto.decode_control(fr.payload)? } catch {
+                                                hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => {
+                                                    ok = false
+                                                    .Ping { seq: 0 }
+                                                }
+                                            }
+                                            match ack {
+                                                .ResumeAck { was_delta: ack_delta, .. } => {
+                                                    resume_acked = true
+                                                    was_delta = ack_delta
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                .None => more = false
+                            }
+                        }
+                    } else {
+                        j += 1
+                    }
+                }
+            }
+
+            tick += 1
+        }
+
+        // `was_delta`: the host is never more than a few generations behind (no commits happen
+        // while the link is down and history retains 64), so the catch-up is always incremental.
+        ok && clicks >= 1 && scene_delivered >= 3 && scene_latency_max <= 2 * rtt + 24 && pty_delivered >= 2 && pty_bytes >= pty_delivered * 16 && resumed && resume_acked && was_delta && host_gen == server.gen && tree_set_eq(host_tree, server.current)
+    }
+}

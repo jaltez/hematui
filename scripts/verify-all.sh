@@ -9,7 +9,9 @@ mkdir -p "$OUT_DIR"
 cd "$ROOT_DIR"
 
 echo "==> 0. blood pkg fetch (verify dependency provenance receipts for package.lock)"
-# Receipts live in the gitignored .blood/ cache, so fresh clones & CI must fetch first.
+# Receipts are materialised into the user-level Blood cache (~/.cache/blood) by
+# `blood pkg fetch`; `blood check` refuses to run without them, so any fresh machine
+# (CI runner, new clone) must fetch first.
 blood pkg fetch
 
 echo "==> 1. blood check"
