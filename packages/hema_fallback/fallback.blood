@@ -262,10 +262,10 @@ priv fn render_node<Msg: std.Clone>(
                 if cols >= 60 {
                     // Sub-cell Unicode (braille): 2 samples per cell over 8 levels.
                     for line in format_braille_chart(node.props.series, 24, 2) {
-                        v.text(line, .{ foreground: tui.Color.rgb(72, 210, 196) })
+                        v.text(line, .{ foreground: ui.tokens.PackedColor.rgb(72, 210, 196) })
                     }
                 } else {
-                    v.text(spark, .{ foreground: tui.Color.rgb(72, 210, 196) })
+                    v.text(spark, .{ foreground: ui.tokens.PackedColor.rgb(72, 210, 196) })
                 }
             }
         }
@@ -280,11 +280,11 @@ priv fn render_node<Msg: std.Clone>(
                 v.text("diff: ${title}", .{ bold: true })
                 for ln in node.props.lines {
                     if ln.starts_with("+") {
-                        v.text_untrusted(ln, .{ foreground: tui.Color.rgb(80, 220, 120) })
+                        v.text_untrusted(ln, .{ foreground: ui.tokens.PackedColor.rgb(80, 220, 120) })
                     } else if ln.starts_with("-") {
-                        v.text_untrusted(ln, .{ foreground: tui.Color.rgb(240, 100, 100) })
+                        v.text_untrusted(ln, .{ foreground: ui.tokens.PackedColor.rgb(240, 100, 100) })
                     } else if ln.starts_with("@@") {
-                        v.text_untrusted(ln, .{ foreground: tui.Color.rgb(100, 190, 240), dim: true })
+                        v.text_untrusted(ln, .{ foreground: ui.tokens.PackedColor.rgb(100, 190, 240), dim: true })
                     } else {
                         v.text_untrusted(ln, .{ dim: true })
                     }
@@ -294,7 +294,7 @@ priv fn render_node<Msg: std.Clone>(
         .ApprovalCard => {
             v.col(tui.Box { border: .Rounded, padding: tui.Insets.xy(1, 0), gap: 0, width: .Fill }) { mut v =>
                 let tag = if node.props.badge.is_empty() { "" } else { "[${node.props.badge}] " }
-                v.text("${tag}${node.props.title}", .{ bold: true, foreground: tui.Color.rgb(250, 190, 75) })
+                v.text("${tag}${node.props.title}", .{ bold: true, foreground: ui.tokens.PackedColor.rgb(250, 190, 75) })
                 v.text_untrusted(node.props.text, .{ dim: true })
                 v.row(tui.Box { gap: 2 }) { mut v =>
                     match node.props.action_id {
@@ -326,11 +326,11 @@ priv fn render_node<Msg: std.Clone>(
                 v.text(heading, .{ bold: true })
                 for item in node.props.lines {
                     if item.starts_with("ok|") {
-                        v.text_untrusted("✓ ${item[3..]}", .{ foreground: tui.Color.rgb(80, 220, 120) })
+                        v.text_untrusted("✓ ${item[3..]}", .{ foreground: ui.tokens.PackedColor.rgb(80, 220, 120) })
                     } else if item.starts_with("err|") {
-                        v.text_untrusted("✗ ${item[4..]}", .{ foreground: tui.Color.rgb(240, 100, 100) })
+                        v.text_untrusted("✗ ${item[4..]}", .{ foreground: ui.tokens.PackedColor.rgb(240, 100, 100) })
                     } else if item.starts_with("run|") {
-                        v.text_untrusted("● ${item[4..]}", .{ foreground: tui.Color.rgb(100, 190, 240) })
+                        v.text_untrusted("● ${item[4..]}", .{ foreground: ui.tokens.PackedColor.rgb(100, 190, 240) })
                     } else {
                         v.text_untrusted("• ${item}", .{})
                     }

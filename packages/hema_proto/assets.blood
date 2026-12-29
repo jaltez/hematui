@@ -76,15 +76,15 @@ pub fn encode_asset_chunk(c: AssetChunk) -> Vec<u8> fails { WireError } {
     if c.offset.to_u64() > c.total_len.to_u64() || end > c.total_len.to_u64() {
         fail .FrameTooLarge
     }
-    let w = std.bytes.Writer.with_capacity(32 + c.data.len())
-    w.push_u8(1)
+    let w = Vec.with_capacity<u8>(32 + c.data.len())
+    w.push(1)
     write_bounded_str(mut w, c.asset_id)?
-    w.push_u8(c.mime.to_u8())
+    w.push(c.mime.to_u8())
     w.push_u32_le(c.total_len)
     w.push_u32_le(c.offset)
     w.push_u32_le(c.data.len().to_u32())
     w.push_bytes(c.data)
-    w.into_vec()
+    w
 }
 
 pub fn decode_asset_chunk(src: [u8]) -> AssetChunk fails { WireError } {

@@ -1,6 +1,6 @@
 namespace hema.proto
 
-priv fn write_str(mut w: std.bytes.Writer, s: str) fails { WireError } {
+priv fn write_str(mut w: Vec<u8>, s: str) fails { WireError } {
     let b = std.bytes.of_str(s)
     if b.len() > 65535 {
         fail .FrameTooLarge
@@ -15,13 +15,13 @@ priv fn read_str(mut r: std.bytes.Reader) -> str fails { WireError } {
     try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail .CodecError }
 }
 
-priv fn write_opt_action(mut w: std.bytes.Writer, act: Option<ActionId>) {
+priv fn write_opt_action(mut w: Vec<u8>, act: Option<ActionId>) {
     match act {
         .Some(a) => {
-            w.push_u8(1)
+            w.push(1)
             w.push_u32_le(a.raw)
         }
-        .None => w.push_u8(0)
+        .None => w.push(0)
     }
 }
 
@@ -36,15 +36,15 @@ priv fn read_opt_action(mut r: std.bytes.Reader) -> Option<ActionId> fails { Wir
     }
 }
 
-priv fn write_node(mut w: std.bytes.Writer, n: SceneNode) fails { WireError } {
+priv fn write_node(mut w: Vec<u8>, n: SceneNode) fails { WireError } {
     w.push_u64_le(n.id.raw)
-    w.push_u8(n.kind.to_u8())
+    w.push(n.kind.to_u8())
     match n.parent {
         .Some(p) => {
-            w.push_u8(1)
+            w.push(1)
             w.push_u64_le(p.raw)
         }
-        .None => w.push_u8(0)
+        .None => w.push(0)
     }
     w.push_u32_le(n.order)
     write_str(mut w, n.props.title)?
@@ -52,9 +52,9 @@ priv fn write_node(mut w: std.bytes.Writer, n: SceneNode) fails { WireError } {
     write_str(mut w, n.props.badge)?
     write_opt_action(mut w, n.props.action_id)
     write_opt_action(mut w, n.props.secondary_action_id)
-    w.push_u8(n.props.dir.to_u8())
-    w.push_u8(n.props.gap)
-    w.push_u8(n.props.pad)
+    w.push(n.props.dir.to_u8())
+    w.push(n.props.gap)
+    w.push(n.props.pad)
     w.push_u16_le(n.props.z_index)
     w.push_u16_le(n.props.split_ratio_bp)
     let bits: u8 = (if n.props.selected { 1u8 } else { 0u8 })
@@ -62,8 +62,8 @@ priv fn write_node(mut w: std.bytes.Writer, n: SceneNode) fails { WireError } {
         | (if n.props.bold { 4u8 } else { 0u8 })
         | (if n.props.dim { 8u8 } else { 0u8 })
         | (if n.props.border { 16u8 } else { 0u8 })
-    w.push_u8(bits)
-    w.push_u8(n.props.enter_motion.to_u8())
+    w.push(bits)
+    w.push(n.props.enter_motion.to_u8())
     w.push_u16_le(n.props.pty_stream_id)
 
     if n.props.series.len() > MAX_SERIES_LEN.to_u64() {
@@ -87,7 +87,7 @@ priv fn write_node(mut w: std.bytes.Writer, n: SceneNode) fails { WireError } {
     if n.kind == .Media {
         write_str(mut w, n.props.asset_id)?
         write_str(mut w, n.props.alt_text)?
-        w.push_u8(n.props.media_fit.to_u8())
+        w.push(n.props.media_fit.to_u8())
         w.push_u16_le(n.props.px_w)
         w.push_u16_le(n.props.px_h)
     }
@@ -185,32 +185,32 @@ priv fn read_node(mut r: std.bytes.Reader) -> SceneNode fails { WireError } {
 }
 
 pub fn encode_patch(patch: ScenePatch) -> Vec<u8> fails { WireError } {
-    let w = std.bytes.Writer.with_capacity(64 + patch.ops.len() * 48)
+    let w = Vec.with_capacity<u8>(64 + patch.ops.len() * 48)
     w.push_u64_le(patch.gen)
     w.push_u32_le(patch.ops.len().to_u32())
     for op in patch.ops {
         match op {
             .Create(node) => {
-                w.push_u8(1)
+                w.push(1)
                 write_node(mut w, node)?
             }
             .Update(node) => {
-                w.push_u8(2)
+                w.push(2)
                 write_node(mut w, node)?
             }
             .Remove(id) => {
-                w.push_u8(3)
+                w.push(3)
                 w.push_u64_le(id.raw)
             }
             .Animate { id, preset, delay_ms } => {
-                w.push_u8(4)
+                w.push(4)
                 w.push_u64_le(id.raw)
-                w.push_u8(preset.to_u8())
+                w.push(preset.to_u8())
                 w.push_u16_le(delay_ms)
             }
         }
     }
-    w.into_vec()
+    w
 }
 
 pub fn decode_patch(src: [u8]) -> ScenePatch fails { WireError } {

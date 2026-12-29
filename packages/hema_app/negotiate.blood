@@ -96,7 +96,7 @@ pub fn resolve_launch_mode(
 /// Probes an attached TTY in-band with `HEMA_APC_PROBE` + `DA1` (120 ms max deadline).
 /// Returns `(is_tty, probe_reply)` and always restores the terminal cleanly before returning.
 pub fn probe_current_terminal() -> (bool, Option<hema.proto.HandshakeEvent>) needs {
-    std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup
+    std.sys.Env, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup
 } {
     let host = terminal.Host.open()
     let tty = host.is_tty()

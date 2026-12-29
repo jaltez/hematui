@@ -56,11 +56,11 @@ pub fn encode_frame_with_dict(frame: Frame, try_compress: bool, dict: str) -> Ve
         let dict_bytes = std.bytes.of_str(dict)
         let dict_lz4 = lz4_try_block_dict(frame.payload, dict_bytes)
         if dict_lz4.len() > 0 && (dict_lz4.len() + 4) < wire_payload.len() {
-            let dw = std.bytes.Writer.with_capacity(4 + dict_lz4.len())
+            let dw = Vec.with_capacity<u8>(4 + dict_lz4.len())
             dw.push_u32_le(frame.payload.len().to_u32())
             dw.push_bytes(dict_lz4)
             flags = (frame.flags & mask_clean) | FLAG_COMPRESSED_LZ4 | FLAG_DICT_LZ4
-            wire_payload = dw.into_vec()
+            wire_payload = move dw
         }
     }
 
@@ -68,13 +68,13 @@ pub fn encode_frame_with_dict(frame: Frame, try_compress: bool, dict: str) -> Ve
         fail .FrameTooLarge
     }
 
-    let w = std.bytes.Writer.with_capacity(FRAME_HEADER_BYTES + wire_payload.len())
-    w.push_u8(frame.channel.to_u8())
-    w.push_u8(flags)
+    let w = Vec.with_capacity<u8>(FRAME_HEADER_BYTES + wire_payload.len())
+    w.push(frame.channel.to_u8())
+    w.push(flags)
     w.push_u16_le(frame.stream_id)
     w.push_u32_le(wire_payload.len().to_u32())
     w.push_bytes(wire_payload)
-    w.into_vec()
+    w
 }
 
 pub fn decode_frame(src: [u8]) -> (Frame, u64) fails { WireError } {

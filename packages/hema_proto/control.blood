@@ -106,7 +106,7 @@ pub enum ControlMsg {
 }
 
 /// Writes a length-prefixed UTF-8 string bounded by `MAX_ASSET_ID_LEN`.
-pub fn write_bounded_str(mut w: std.bytes.Writer, s: str) fails { WireError } {
+pub fn write_bounded_str(mut w: Vec<u8>, s: str) fails { WireError } {
     let b = std.bytes.of_str(s)
     if b.len() > MAX_ASSET_ID_LEN.to_u64() {
         fail .FrameTooLarge
@@ -124,7 +124,7 @@ pub fn read_bounded_str(mut r: std.bytes.Reader) -> str fails { WireError } {
     try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail .CodecError }
 }
 
-priv fn write_control_str(mut w: std.bytes.Writer, s: str) fails { WireError } {
+priv fn write_control_str(mut w: Vec<u8>, s: str) fails { WireError } {
     write_bounded_str(mut w, s)?
 }
 
@@ -132,15 +132,15 @@ priv fn read_control_str(mut r: std.bytes.Reader) -> str fails { WireError } {
     read_bounded_str(mut r)?
 }
 
-priv fn write_viewport(mut w: std.bytes.Writer, vp: ViewportProfile) {
-    w.push_u8(vp.class.to_u8())
-    w.push_u8(vp.pointer.to_u8())
+priv fn write_viewport(mut w: Vec<u8>, vp: ViewportProfile) {
+    w.push(vp.class.to_u8())
+    w.push(vp.pointer.to_u8())
     w.push_u16_le(vp.cols)
     w.push_u16_le(vp.rows)
     w.push_u16_le(vp.px_w)
     w.push_u16_le(vp.px_h)
     w.push_u16_le(vp.dpr_x100)
-    w.push_u8(if vp.reduced_motion { 1u8 } else { 0u8 })
+    w.push(if vp.reduced_motion { 1u8 } else { 0u8 })
 }
 
 priv fn read_viewport(mut r: std.bytes.Reader) -> ViewportProfile fails { WireError } {
@@ -165,65 +165,65 @@ priv fn read_viewport(mut r: std.bytes.Reader) -> ViewportProfile fails { WireEr
 }
 
 pub fn encode_control(msg: ControlMsg) -> Vec<u8> fails { WireError } {
-    let w = std.bytes.Writer.with_capacity(40)
+    let w = Vec.with_capacity<u8>(40)
     match msg {
         .Hello { protocol_version, client_id, viewport } => {
-            w.push_u8(1)
+            w.push(1)
             w.push_u16_le(protocol_version)
             w.push_u32_le(client_id.raw)
             write_viewport(mut w, viewport)
         }
         .Resume { session_id, client_id, last_acked_gen, viewport } => {
-            w.push_u8(2)
+            w.push(2)
             w.push_u64_le(session_id.raw)
             w.push_u32_le(client_id.raw)
             w.push_u64_le(last_acked_gen)
             write_viewport(mut w, viewport)
         }
         .ResumeAck { session_id, current_gen, was_delta } => {
-            w.push_u8(3)
+            w.push(3)
             w.push_u64_le(session_id.raw)
             w.push_u64_le(current_gen)
-            w.push_u8(if was_delta { 1u8 } else { 0u8 })
+            w.push(if was_delta { 1u8 } else { 0u8 })
         }
         .AckGen { client_id, gen } => {
-            w.push_u8(4)
+            w.push(4)
             w.push_u32_le(client_id.raw)
             w.push_u64_le(gen)
         }
         .ViewportChanged { client_id, viewport } => {
-            w.push_u8(5)
+            w.push(5)
             w.push_u32_le(client_id.raw)
             write_viewport(mut w, viewport)
         }
         .WindowUpdate { channel, stream_id, credits } => {
-            w.push_u8(6)
-            w.push_u8(channel.to_u8())
+            w.push(6)
+            w.push(channel.to_u8())
             w.push_u16_le(stream_id)
             w.push_u16_le(credits)
         }
         .Ping { seq } => {
-            w.push_u8(7)
+            w.push(7)
             w.push_u64_le(seq)
         }
         .Pong { seq } => {
-            w.push_u8(8)
+            w.push(8)
             w.push_u64_le(seq)
         }
         .Shutdown { code } => {
-            w.push_u8(9)
+            w.push(9)
             w.push_u16_le(code)
         }
         .AssetRequest { asset_id } => {
-            w.push_u8(10)
+            w.push(10)
             write_control_str(mut w, asset_id)?
         }
         .AssetUnavailable { asset_id } => {
-            w.push_u8(11)
+            w.push(11)
             write_control_str(mut w, asset_id)?
         }
     }
-    w.into_vec()
+    w
 }
 
 pub fn decode_control(src: [u8]) -> ControlMsg fails { WireError } {

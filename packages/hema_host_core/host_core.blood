@@ -197,7 +197,7 @@ pub fn HostSession.pty_styled_rows(s: HostSession, stream_id: u16, max_rows: u64
                 let fg_rgb: Option<u32> = .None
                 if !text.is_empty() {
                     let st = slot.term.style_at(r, 0)
-                    fg_rgb = vt_color_to_rgb(st.fg.to_color())
+                    fg_rgb = vt_color_to_rgb(vt.Style.fg(st))
                 }
                 let has_cursor = cur.row == r
                 out.push(PtyStyledRow {
