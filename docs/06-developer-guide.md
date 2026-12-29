@@ -150,7 +150,7 @@ scripts/build-pwa.sh
 | Client-side `pkg/motion` `POP.enter` spring settle time | **17 frames @ 60 fps** (0 network bytes during animation) |
 | Live two-process E2E IPC (`hema_host --exec-probe` ↔ `hema_demo --proto` + live `pkg/pty` → `pkg/vt`) | **Pass** (`gen=3`, `nodes=16`, `live_pty_echo=true`, `exited_zero=true`) |
 | Live V8/Node E2E (`hema_host_web.wasm` ↔ `hema_ws_bridge` ↔ `hema_demo --proto` + reconnect) | **Pass** (`quads=18`, `runs=16`, `controls=8`, `gen=2`, `resume=ok`) |
-| `hema_host_web.wasm` (`wasm32-unknown-unknown --emit cdylib --release`, full `hema.proto` + `pkg/lz4` + `pkg/vt` + `pkg/motion` + `pkg/ui/web`) | **1,802,012 B raw / 646,007 B gzipped** (CI, Clang 18; `gzip -c` default level) |
+| `hema_host_web.wasm` (`wasm32-unknown-unknown --emit cdylib --release`, full `hema.proto` + `pkg/lz4` + `pkg/vt` + `pkg/motion` + `pkg/ui/web`) | **1,814,224 B raw / 649,410 B gzipped** (CI, Clang 18; `gzip -c` default level) |
 | Workspace test suite (`blood test`) | **53 / 53 passed**, **0 lint findings** |
 
 The wire sizes and the spring settle time are byte-for-byte identical on Clang 18 (CI) and Clang 20; the WASM size shifts by a few KB with the Clang version.
