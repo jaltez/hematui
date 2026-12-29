@@ -112,7 +112,7 @@ fn draw(s: State, mut v: hema.View<Msg>) {
    - **Connected to `hema-host` (local or over SSH)**: Emits a compact binary `ScenePatch` (only mutated nodes/props + declarative `MotionSpec`), compresses with `pkg/lz4` using a pre-seeded HemaTUI dictionary, and streams it on the `Scene` channel.
    - **Running in a classic terminal**: Routes the exact same scene tree through `hema-fallback`:
      - Layout resolves to integer cell coordinates via `pkg/tui` / `pkg/terminal`.
-     - `Canvas` series render as Unicode block sparklines today; the pixel path (**Kitty Graphics `U+10EEEE` placeholders if inside `tmux` → Sixel → sub-cell Unicode**) has encoders in `hema_fallback/pixel_proto.blood` but is not yet dispatched from `render_scene` (see roadmap § Open Items).
+     - `Canvas` series render as a sub-cell braille chart (2 samples per cell, 8 levels) on terminals ≥ 60 columns and as Unicode block sparklines on narrower ones; the pixel path (**Kitty Graphics `U+10EEEE` placeholders if inside `tmux` → Sixel → sub-cell Unicode**) has encoders in `hema_fallback/pixel_proto.blood` but is not yet dispatched from `render_scene` (see roadmap § Open Items).
      - `v.layer(...)` maps to z-ordered modal overlays with crisp box borders.
      - `v.pty_pane(...)` multiplexes or hands through cleanly.
 3. User interactions (hover, smooth wheel scroll, split drag, spring transitions, window focus) execute **locally in `hema-host` at 60–120 fps**; only semantic `Msg` events and viewport-window requests cross the wire back to the app.

@@ -130,3 +130,41 @@ test "Kitty Graphics + U+10EEEE Unicode Placeholders and Sixel encoders emit val
     let u_out = render_sparkline_for_tier(.SubcellTui, 7, [10u16, 40u16, 90u16])
     assert u_out.contains("▁") && u_out.contains("█")
 }
+
+test "braille chart resamples to the requested width and fills bottom-up over rows*4 levels" {
+    // Rising ramp 0..7 → 8 levels, 2 samples per cell over 4 cells and 2 rows.
+    let ramp = format_braille_chart([0u16, 1, 2, 3, 4, 5, 6, 7], 4, 2)
+    assert ramp.len() == 2
+    assert ramp[0] == "⠀⠀⣠⣾"
+    assert ramp[1] == "⣠⣾⣿⣿"
+
+    // Downsampling keeps peaks (max per bucket), so spikes stay visible.
+    assert resample_max([5u16, 50, 6, 7, 8, 9, 60, 10, 11, 12, 13, 14, 15, 16, 70, 18, 19, 20, 21, 22], 10) == [50u16, 7, 9, 60, 12, 14, 16, 70, 20, 22]
+    let spiky = format_braille_chart([5u16, 50, 6, 7, 8, 9, 60, 10, 11, 12, 13, 14, 15, 16, 70, 18, 19, 20, 21, 22], 5, 2)
+    assert spiky[0] == "⡀⢠⠀⢸⠀"
+    assert spiky[1] == "⣇⣸⣀⣼⣤"
+
+    // Upsampling repeats the nearest sample; a single row gives 4 levels.
+    assert format_braille_chart([10u16, 30, 20], 3, 1) == ["⣀⣿⣤"]
+    // A flat series sits at mid height instead of collapsing to the baseline.
+    assert format_braille_chart([7u16, 7, 7], 2, 1) == ["⣤⣤"]
+    assert format_braille_chart([], 4, 2) == ["(no data)"]
+    assert format_braille_chart([1u16], 0, 2).is_empty()
+}
+
+test "fallback renders Canvas as a braille chart on wide terminals and a block sparkline on narrow ones" {
+    let hv = hema.kit.View.new<FallbackMsg>()
+    hv.sparkline("lat", "Latency", [10u16, 25, 50, 80, 40], "ms")
+    let (tree, actions) = hv.finish()
+
+    let wide = render_snapshot_text(tree.clone(), actions.clone(), 96, 12)
+    assert wide.contains("Latency: 40ms")
+    // 24 cells x 2 rows of braille for a 5-sample series (upsampled to 48 samples).
+    let chart = format_braille_chart([10u16, 25, 50, 80, 40], 24, 2)
+    assert wide.contains(chart[0]) && wide.contains(chart[1])
+
+    let narrow = render_snapshot_text(tree, actions, 42, 12)
+    assert narrow.contains("Latency: 40ms")
+    assert narrow.contains(format_unicode_sparkline([10u16, 25, 50, 80, 40]))
+    assert !narrow.contains(chart[1])
+}

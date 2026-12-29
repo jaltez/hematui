@@ -27,6 +27,107 @@ pub fn format_unicode_sparkline(series: [u16]) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+/// Resamples `series` to exactly `n` buckets: the maximum per bucket when downsampling
+/// (peaks stay visible), the nearest sample when upsampling.
+pub fn resample_max(series: [u16], n: u64) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(n)
+    if n == 0 || series.len() == 0 {
+        return out
+    }
+    if series.len() >= n {
+        // Buckets of `q` or `q + 1` samples cover the series exactly once.
+        let q = series.len() / n
+        let r = series.len() - q * n
+        let i: u64 = 0
+        for b in 0..n {
+            let take = if b < r { q + 1 } else { q }
+            let m = series[i]
+            for k in 0..take {
+                let v = series[i + k]
+                if v > m {
+                    m = v
+                }
+            }
+            out.push(m)
+            i += take
+        }
+        return out
+    }
+    for b in 0..n {
+        out.push(series[b * series.len() / n])
+    }
+    out
+}
+
+/// Renders a data series as a filled braille area chart (`\u2800` + dot bits): two samples per
+/// cell (left and right dot columns), `rows` braille rows giving `rows * 4` vertical levels filled
+/// bottom-up. Returns `rows` strings, top row first; an empty series yields one `(no data)` row.
+pub fn format_braille_chart(series: [u16], cells: u64, rows: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if series.len() == 0 {
+        out.push("(no data)")
+        return out
+    }
+    if cells == 0 || rows == 0 {
+        return out
+    }
+    let samples = resample_max(series, cells * 2)
+    let min_v: u16 = series[0]
+    let max_v: u16 = series[0]
+    for v in series {
+        if v < min_v {
+            min_v = v
+        }
+        if v > max_v {
+            max_v = v
+        }
+    }
+    let span = if max_v > min_v { (max_v - min_v).to_u64() } else { 1u64 }
+    // Filled height per sample on a 0..=rows*4 scale (a flat series sits at mid height).
+    let levels = rows * 4
+    let heights = Vec.with_capacity<u64>(samples.len())
+    for v in samples {
+        let h = if max_v == min_v {
+            levels / 2
+        } else {
+            1 + ((v.to_u64() - min_v.to_u64()) * (levels - 1)) / span
+        }
+        heights.push(h)
+    }
+    // Braille rows are emitted top-first; `from_bottom` counts rows from the bottom (0 = bottom).
+    for top in 0..rows {
+        let from_bottom = rows - 1 - top
+        let line = std.bytes.Bytes.with_capacity(cells * 3)
+        for c in 0..cells {
+            let bits: u8 = 0
+            for col in 0..2u64 {
+                let h = heights[c * 2 + col]
+                let in_row = if h > from_bottom * 4 { h - from_bottom * 4 } else { 0u64 }
+                // Dot order bottom-up within a row: dot7/8 (row 3), dot3/6 (row 2), dot2/5 (row 1), dot1/4 (row 0).
+                if in_row >= 1 {
+                    bits |= if col == 0 { 0x40u8 } else { 0x80u8 }
+                }
+                if in_row >= 2 {
+                    bits |= if col == 0 { 0x04u8 } else { 0x20u8 }
+                }
+                if in_row >= 3 {
+                    bits |= if col == 0 { 0x02u8 } else { 0x10u8 }
+                }
+                if in_row >= 4 {
+                    bits |= if col == 0 { 0x01u8 } else { 0x08u8 }
+                }
+            }
+            // U+2800 + bits as a 3-byte UTF-8 sequence (0xE2, 0xA0..0xA3, 0x80..0xBF).
+            let cp = 0x2800u32 + bits.to_u32()
+            line.push_byte(0xE2u8)
+            line.push_byte(0x80u8 | ((cp >> 6) & 0x3Fu32).to_u8())
+            line.push_byte(0x80u8 | (cp & 0x3Fu32).to_u8())
+        }
+        out.push(std.text.from_utf8_lossy(line.view_of()))
+    }
+    out
+}
+
 priv fn render_node<Msg: std.Clone>(
     tree: hema.kernel.SceneTree,
     actions: [Msg],
@@ -158,7 +259,14 @@ priv fn render_node<Msg: std.Clone>(
                     " ${node.props.series[node.props.series.len() - 1]}${node.props.badge}"
                 }
                 v.text("${heading}:${last_str}", .{ bold: true })
-                v.text(spark, .{ foreground: tui.Color.rgb(72, 210, 196) })
+                if cols >= 60 {
+                    // Sub-cell Unicode (braille): 2 samples per cell over 8 levels.
+                    for line in format_braille_chart(node.props.series, 24, 2) {
+                        v.text(line, .{ foreground: tui.Color.rgb(72, 210, 196) })
+                    }
+                } else {
+                    v.text(spark, .{ foreground: tui.Color.rgb(72, 210, 196) })
+                }
             }
         }
         .Media => {
