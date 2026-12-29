@@ -19,11 +19,107 @@ pub fn pty_preset_bytes(preset: u8) -> Vec<u8> {
     }
 }
 
+/// One media asset decoded and uploaded to the GPU window (`Media` nodes reference it by id).
+pub struct HostImageEntry {
+    pub asset_id: str,
+    pub image: ui.ImageId,
+    pub px_w: u32,
+    pub px_h: u32,
+}
+
+/// Per-window cache of uploaded media images; oldest entries are released past `max_entries`.
+pub struct HostImageCache {
+    pub entries: Vec<HostImageEntry>,
+    pub max_entries: u64,
+}
+
+pub fn HostImageCache.new() -> HostImageCache {
+    HostImageCache {
+        entries: Vec.new<HostImageEntry>(),
+        max_entries: 32,
+    }
+}
+
+pub fn HostImageCache.lookup(cache: HostImageCache, asset_id: str) -> Option<HostImageEntry> {
+    for e in cache.entries {
+        if e.asset_id == asset_id {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// A decoded media asset ready for GPU upload (straight-alpha sRGB RGBA8, as `pkg/image` returns).
+pub struct DecodedImage {
+    pub px_w: u32,
+    pub px_h: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Decodes one complete asset with `pkg/image` (PNG, JPEG, WebP, GIF, BMP, QOI).
+/// `None` for undecodable bytes or assets over `image.Caps` limits.
+pub fn decode_asset(asset: hema.host.core.HostAsset) -> Option<DecodedImage> {
+    let img = try { image.decode(asset.data, image.Caps.default())? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None
+    }
+    .Some(DecodedImage {
+        px_w: img.w,
+        px_h: img.h,
+        pixels: img.pixels,
+    })
+}
+
+/// Decodes every asset whose bytes just finished arriving and uploads it to the GPU window
+/// exactly once (afterwards the bytes are freed in the session). Decode runs on the UI thread:
+/// v0.1 assets are small previews bounded by `MAX_ASSET_BYTES`. Called from the draw path, so
+/// the window is live; a failed upload leaves the alt-text placeholder in place.
+pub fn sync_images(
+    mut session: hema.host.core.HostSession,
+    mut sh: ui.Window,
+    mut cache: HostImageCache,
+) needs { ui.WindowHost } {
+    for id in session.ready_assets() {
+        if HostImageCache.lookup(cache, id).is_some() {
+            continue
+        }
+        match session.take_asset(id) {
+            .Some(asset) => {
+                let decoded = decode_asset(asset)
+                if decoded is .None {
+                    continue
+                }
+                let img = decoded ?? DecodedImage { px_w: 0, px_h: 0, pixels: Vec.new<u8>() }
+                let image_id = sh.upload_image(img.pixels, img.px_w.to_u64(), img.px_h.to_u64())
+                if image_id.is_none() {
+                    continue
+                }
+                if cache.entries.len() >= cache.max_entries && cache.entries.len() > 0 {
+                    // Evict the oldest upload (rare: only past `max_entries` distinct assets).
+                    sh.release_image(cache.entries[0].image)
+                    let kept = Vec.with_capacity<HostImageEntry>(cache.entries.len())
+                    for i in 1..cache.entries.len() {
+                        kept.push(cache.entries[i].clone())
+                    }
+                    cache.entries = move kept
+                }
+                cache.entries.push(HostImageEntry {
+                    asset_id: id.clone(),
+                    image: image_id,
+                    px_w: img.px_w,
+                    px_h: img.px_h,
+                })
+            }
+            .None => {}
+        }
+    }
+}
+
 /// Renders a retained `hema.host.core.HostSession` scene graph directly onto
 /// Blood's native GPU `ui.View<HostMsg>`, adapting semantically between
 /// `Wide` desktop layouts and `Compact` mobile drawer/sheet layouts while driving
 /// animations from live `pkg/motion` spring tracks and colored `pkg/vt` panes.
-pub fn render_session(session: hema.host.core.HostSession, mut v: ui.View<HostMsg>) {
+/// `Media` nodes show their uploaded image from `images` or a placeholder with the alt text.
+pub fn render_session(session: hema.host.core.HostSession, mut v: ui.View<HostMsg>, images: HostImageCache) {
     let t = ui.Theme.dark()
     let pad_pt: f32 = if session.viewport.class == .Compact { 10.0 } else { 16.0 }
     let root_style = v.style(ui.Style {
@@ -34,7 +130,7 @@ pub fn render_session(session: hema.host.core.HostSession, mut v: ui.View<HostMs
     v.col("hema_root", ui.Box { h: .Fill, gap: 10.0, style: root_style }) { mut v =>
         let roots = session.tree.children_of(.None)
         for root in roots {
-            render_gpu_node(session, root, t, mut v, 0)
+            render_gpu_node(session, root, t, images, mut v, 0)
         }
     }
 }
@@ -43,6 +139,7 @@ priv fn render_gpu_node(
     session: hema.host.core.HostSession,
     node: hema.proto.SceneNode,
     t: ui.Theme,
+    images: HostImageCache,
     mut v: ui.View<HostMsg>,
     depth: u16,
 ) {
@@ -73,7 +170,7 @@ priv fn render_gpu_node(
                         v.text("${key}_t", node.props.title, ui.StyleId.none())
                     }
                     for ch in children {
-                        render_gpu_node(session, ch, t, mut v, depth + 1)
+                        render_gpu_node(session, ch, t, images, mut v, depth + 1)
                     }
                 }
             } else {
@@ -82,7 +179,7 @@ priv fn render_gpu_node(
                         v.text("${key}_t", node.props.title, ui.StyleId.none())
                     }
                     for ch in children {
-                        render_gpu_node(session, ch, t, mut v, depth + 1)
+                        render_gpu_node(session, ch, t, images, mut v, depth + 1)
                     }
                 }
             }
@@ -93,16 +190,16 @@ priv fn render_gpu_node(
                     let btn_lbl = if session.drawer_open { "Hide Sidebar" } else { "Show Sidebar" }
                     v.button("${key}_drawer_btn", btn_lbl, HostMsg.ToggleDrawer)
                     if session.drawer_open {
-                        render_gpu_node(session, children[0], t, mut v, depth + 1)
+                        render_gpu_node(session, children[0], t, images, mut v, depth + 1)
                     }
                     for i in 1..children.len() {
-                        render_gpu_node(session, children[i], t, mut v, depth + 1)
+                        render_gpu_node(session, children[i], t, images, mut v, depth + 1)
                     }
                 }
             } else {
                 v.row(key, ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
                     for ch in children {
-                        render_gpu_node(session, ch, t, mut v, depth + 1)
+                        render_gpu_node(session, ch, t, images, mut v, depth + 1)
                     }
                 }
             }
@@ -123,7 +220,7 @@ priv fn render_gpu_node(
                     v.text("${key}_title", node.props.title, ui.StyleId.none())
                 }
                 for ch in children {
-                    render_gpu_node(session, ch, t, mut v, depth + 1)
+                    render_gpu_node(session, ch, t, images, mut v, depth + 1)
                 }
             }
         }
@@ -192,7 +289,7 @@ priv fn render_gpu_node(
         .VList => {
             v.col(key, ui.Box { gap: gap_pt }) { mut v =>
                 for ch in children {
-                    render_gpu_node(session, ch, t, mut v, depth + 1)
+                    render_gpu_node(session, ch, t, images, mut v, depth + 1)
                 }
             }
         }
@@ -226,7 +323,24 @@ priv fn render_gpu_node(
             }
         }
         .Media => {
-            v.text(key, "[Media Asset]", ui.StyleId.none())
+            match HostImageCache.lookup(images, node.props.asset_id) {
+                .Some(entry) => {
+                    // Intrinsic pixel size (or the node's declared box), scaled down to fit the layout.
+                    let iw = if entry.px_w > 0 { entry.px_w.to_f32() } else if node.props.px_w > 0 { node.props.px_w.to_f32() } else { 64.0 }
+                    let ih = if entry.px_h > 0 { entry.px_h.to_f32() } else if node.props.px_h > 0 { node.props.px_h.to_f32() } else { 64.0 }
+                    let max_w = if compact { 260.0f32 } else { 480.0f32 }
+                    let max_h = if compact { 160.0f32 } else { 320.0f32 }
+                    let scale_w = max_w / iw
+                    let scale_h = max_h / ih
+                    let scale = if scale_w < scale_h { scale_w } else { scale_h }
+                    let scale = if scale > 1.0 { 1.0f32 } else { scale }
+                    v.image(key, ui.Size { w: iw * scale, h: ih * scale }, entry.image)
+                }
+                .None => {
+                    let label = if node.props.alt_text.is_empty() { "[Media Asset]" } else { "[Media] ${node.props.alt_text}" }
+                    v.text(key, label, ui.StyleId.none())
+                }
+            }
         }
         .DiffView => {
             let diff_style = v.style(ui.Style {

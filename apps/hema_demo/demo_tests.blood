@@ -50,7 +50,7 @@ test "resumable HemaProto workbench via hema.app handles ClickAction, ApprovalCa
             client_id: hema.proto.ClientId.new(2),
             last_acked_gen: 1,
             viewport: mobile.viewport,
-        }),
+        })?,
     }, draw, update)?
     assert resume_out.len() == 2
     for w in resume_out {
@@ -72,4 +72,42 @@ test "resumable HemaProto workbench via hema.app handles ClickAction, ApprovalCa
         payload: hema.proto.encode_input(.Close),
     }, draw, update)?
     assert srv.closed
+}
+
+test "MediaPreview end-to-end: the host pulls a registered PNG over Channel.Assets byte-for-byte" {
+    let srv = hema.app.AppServer.new<State, Msg>(State {})
+    for a in demo_assets() {
+        srv.register_asset(a.id, a.mime, a.data.clone())?
+    }
+    assert srv.assets.len() == 1
+    let host = hema.host.core.HostSession.new()
+    let f1 = srv.emit_delta(draw_media)?
+    let _ = host.apply_wire_frame(f1)?
+    assert host.gen == 1 && host.tree.len() == 5
+
+    let wanted = host.pending_asset_requests()
+    assert wanted.len() == 1 && wanted[0] == "icon:demo"
+    for id in wanted {
+        host.mark_asset_requested(id.clone())
+    }
+    let frames = srv.handle_frame(hema.proto.Frame {
+        channel: .Control,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_control(.AssetRequest { asset_id: "icon:demo" })?,
+    }, draw_media, update)?
+    assert frames.len() == 1
+    for w in frames {
+        let _ = host.apply_wire_frame(w)?
+    }
+    let ready = host.ready_assets()
+    assert ready.len() == 1 && ready[0] == "icon:demo"
+    match host.take_asset("icon:demo") {
+        .Some(asset) => {
+            assert asset.mime == .Png
+            assert asset.data == DEMO_ICON_PNG.to_vec()
+        }
+        .None => assert false
+    }
+    assert host.pending_asset_requests().is_empty()
 }

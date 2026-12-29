@@ -1,12 +1,16 @@
 namespace hema.host
 
-struct HostAppState {
-    session: hema.host.core.HostSession,
-    pending_clicks: Vec<hema.proto.ActionId>,
+/// State drawn into a `ui.Scene`: the synced session, clicks awaiting dispatch and the
+/// uploaded media images its `Media` nodes show.
+pub struct HostAppState {
+    pub session: hema.host.core.HostSession,
+    pub pending_clicks: Vec<hema.proto.ActionId>,
+    pub images: HostImageCache,
 }
 
-priv fn draw_host_app(s: HostAppState, mut v: ui.View<HostMsg>) {
-    render_session(s.session, mut v)
+/// `ui.Scene` draw callback (headless probe, demo window, tests).
+pub fn draw_host_app(s: HostAppState, mut v: ui.View<HostMsg>) {
+    render_session(s.session, mut v, s.images)
 }
 
 priv fn on_host_msg(mut s: HostAppState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) {
@@ -32,6 +36,7 @@ pub fn run_headless_probe(session: hema.host.core.HostSession) -> bool {
     let st = HostAppState {
         session: session.clone(),
         pending_clicks: Vec.new<hema.proto.ActionId>(),
+        images: HostImageCache.new(),
     }
     let _kind = scene.step_with(st, mut win, text, draw_host_app)
     win.has_pending_offscreen()
@@ -119,12 +124,14 @@ priv fn drive_child_probe(
                 channel: .Control,
                 flags: 0,
                 stream_id: 0,
-                payload: hema.proto.encode_control(.Resume {
+                payload: try { hema.proto.encode_control(.Resume {
                     session_id: hema.proto.SessionId.new(1),
                     client_id: hema.proto.ClientId.new(2),
                     last_acked_gen: 1,
                     viewport: hema.proto.ViewportProfile.mobile(44, 24, 390, 844),
-                }),
+                })? } catch {
+                    hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => Vec.new<u8>()
+                },
             }, false)?
 
             let got_resume = false
@@ -238,6 +245,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 let state = HostAppState {
                     session,
                     pending_clicks: Vec.new<hema.proto.ActionId>(),
+                    images: HostImageCache.new(),
                 }
                 provide { ui.WindowHost } {
                     ui.app.run("HemaTUI Host", 960.0, 600.0, move state, draw_host_app, on_host_msg)

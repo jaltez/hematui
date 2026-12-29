@@ -27,6 +27,7 @@ priv fn draw_test_app(s: FallbackState, mut v: hema.kit.View<FallbackMsg>) {
             v.diff_view("diff", "main.blood", ["@@ -1,1 +1,1 @@", "-old", "+new"])
             v.approval_card("appr", hema.kit.ApprovalCardSpec { title: "Deploy", command: "kubectl apply", risk_badge: "HIGH" }, .Approve, .Reject)
             v.pty_pane("pty", "Shell", 1)
+            v.media_preview("shot", hema.kit.MediaSpec { asset_id: "shot:1", alt_text: "Build chart", px_w: 12, px_h: 8 })
         }
     }
     if s.palette_open {
@@ -49,6 +50,8 @@ test "fallback renders sparkline, diff, approval card, inbox, pty, and modal via
     assert base_rendered.contains("[HIGH] Deploy")
     assert base_rendered.contains("✓ api healthy")
     assert base_rendered.contains("Shell [pty#1]")
+    // Classic terminals have no pixel path yet: the alt text stands in for the image.
+    assert base_rendered.contains("[media] Build chart")
 
     let s_modal = FallbackState { count: 0, palette_open: true }
     let hv_modal = hema.kit.View.new<FallbackMsg>()

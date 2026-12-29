@@ -73,7 +73,7 @@ test "live localhost TCP WebSocket upgrade exchanges binary HemaProto frame over
             channel: .Control,
             flags: 0,
             stream_id: 0,
-            payload: hema.proto.encode_control(.Ping { seq: 777 }),
+            payload: hema.proto.encode_control(.Ping { seq: 777 })?,
         }
         let hema_wire = hema.proto.encode_frame(hema_in, false)?
         let done_ch = std.sync.Channel.new<bool>(1)

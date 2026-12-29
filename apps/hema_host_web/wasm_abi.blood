@@ -155,7 +155,9 @@ pub fn queue_resume_handle(handle: u64, client_id: u32) -> u32 {
                 channel: .Control,
                 flags: 0,
                 stream_id: 0,
-                payload: hema.proto.encode_control(msg),
+                payload: try { hema.proto.encode_control(msg)? } catch {
+                    hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => Vec.new<u8>()
+                },
             })
             1u32
         }

@@ -21,6 +21,8 @@ pub struct PtyShellConfig {
 ///   * `PtyBridge.resize` is applied ONLY from the primary PTY controller's viewport.
 ///   * `Channel.Pty` output is credit-paced via `hema.proto.MuxState` (replenished by
 ///     `Control.WindowUpdate` or automatic fair refill for legacy hosts).
+///   * `Channel.Assets` chunks answering `Control.AssetRequest` share the same mux, so a
+///     media pull can never starve `Control`, `Input`, `Scene` or `Pty`.
 pub fn serve_proto_with_live_pty<S, Msg: std.Clone + std.Storable>(
     move initial: S,
     pty_cfg: PtyShellConfig,
@@ -29,7 +31,21 @@ pub fn serve_proto_with_live_pty<S, Msg: std.Clone + std.Storable>(
 ) needs {
     std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc
 } fails { std.sys.IoError, hema.proto.WireError } {
+    serve_proto_with_live_pty_assets(move initial, pty_cfg, Vec.new<RegisteredAsset>(), draw, update)?
+}
+
+/// `serve_proto_with_live_pty` plus a registry of media assets hosts can pull for `Media` nodes.
+pub fn serve_proto_with_live_pty_assets<S, Msg: std.Clone + std.Storable>(
+    move initial: S,
+    pty_cfg: PtyShellConfig,
+    move assets: Vec<RegisteredAsset>,
+    draw: |S, mut hema.kit.View<Msg>| -> () from { draw },
+    update: |mut S, move Msg| -> AppAction,
+) needs {
+    std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc
+} fails { std.sys.IoError, hema.proto.WireError } {
     let srv = AppServer.new<S, Msg>(move initial)
+    srv.assets = move assets
     let first = srv.emit_delta(draw)?
     std.sys.Stdio.write_out(first)?
 
@@ -80,6 +96,7 @@ pub fn serve_proto_with_live_pty<S, Msg: std.Clone + std.Storable>(
         run_ok = try {
             let mux = hema.proto.MuxState.new(16, 16)
             let pty_backlog = Vec.new<hema.proto.Frame>()
+            let assets_backlog = Vec.new<Vec<u8>>()
             let stdin_closed = false
 
             while !srv.closed && !stdin_closed {
@@ -95,16 +112,25 @@ pub fn serve_proto_with_live_pty<S, Msg: std.Clone + std.Storable>(
                                     let maybe_ctrl: Option<hema.proto.ControlMsg> = try { .Some(hema.proto.decode_control(frame.payload)?) } catch {
                                         hema.proto.WireError.Truncated | hema.proto.WireError.InvalidChannel | hema.proto.WireError.FrameTooLarge | hema.proto.WireError.DecompressLimit | hema.proto.WireError.CodecError | hema.proto.WireError.InvalidTag => .None
                                     }
-                                    if maybe_ctrl is .Some(.WindowUpdate { channel: .Pty, credits, .. }) {
+                                    if maybe_ctrl is .Some(.WindowUpdate { channel, credits, .. }) {
                                         for _ in 0..credits.to_u64() {
-                                            mux = mux.step(.GrantPtyCredit) ?? mux
+                                            mux = match channel {
+                                                .Pty => mux.step(.GrantPtyCredit) ?? mux
+                                                .Assets => mux.step(.GrantAssetCredit) ?? mux
+                                                _ => mux
+                                            }
                                         }
                                     }
                                 }
 
                                 let out_frames = srv.handle_frame(frame, draw, update)?
-                                for wire in out_frames {
-                                    std.sys.Stdio.write_out(wire)?
+                                for wire in move out_frames {
+                                    // Frame header byte 0 is the channel: `Assets` is credit-paced below.
+                                    if !wire.is_empty() && wire[0] == hema.proto.Channel.Assets.to_u8() {
+                                        assets_backlog.push(move wire)
+                                    } else {
+                                        std.sys.Stdio.write_out(wire)?
+                                    }
                                 }
 
                                 match srv.session.primary_pty_viewport() {
@@ -165,6 +191,29 @@ pub fn serve_proto_with_live_pty<S, Msg: std.Clone + std.Storable>(
                         std.sys.Stdio.write_out(wire)?
                     }
                 }
+
+                // Media chunks: lowest priority, one credit per chunk, same fair refill as Pty
+                // for legacy hosts that never send `WindowUpdate`.
+                if !assets_backlog.is_empty() {
+                    if mux.asset_credits == 0 {
+                        mux = mux.step(.GrantAssetCredit) ?? mux
+                    }
+                    let sent_now = Vec.new<Vec<u8>>()
+                    let remaining = Vec.new<Vec<u8>>()
+                    for w in move assets_backlog {
+                        if mux.asset_credits > 0 {
+                            mux = mux.step(.Enqueue(.Assets)) ?? mux
+                            mux = mux.step(.SendNext) ?? mux
+                            sent_now.push(move w)
+                        } else {
+                            remaining.push(move w)
+                        }
+                    }
+                    assets_backlog = move remaining
+                    for w in sent_now {
+                        std.sys.Stdio.write_out(w)?
+                    }
+                }
             }
             true
         }
@@ -193,6 +242,21 @@ pub fn run_auto<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
     std.sys.Env, std.sys.Stdio, std.tasks.Tasks, pty.PtySys,
     terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
 } fails { std.sys.IoError, hema.proto.WireError } {
+    run_auto_with_assets(move initial, title, pty_cfg, Vec.new<RegisteredAsset>(), draw, update)?
+}
+
+/// `run_auto` plus a registry of media assets hosts can pull for `Media` nodes.
+pub fn run_auto_with_assets<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+    move initial: S,
+    title: str,
+    pty_cfg: PtyShellConfig,
+    move assets: Vec<RegisteredAsset>,
+    draw: |S, mut hema.kit.View<Msg>| -> () from { draw },
+    update: |mut S, move Msg| -> AppAction,
+) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.tasks.Tasks, pty.PtySys,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+} fails { std.sys.IoError, hema.proto.WireError } {
     let args = std.os.args()
     let env_mode = std.sys.Env.var("HEMA_MODE")
     let (is_tty, reply) = if args.len() > 0 && (args[0] == "--proto" || args[0] == "--interactive" || args[0] == "-i" || args[0] == "--snapshot") {
@@ -203,7 +267,7 @@ pub fn run_auto<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
     let (mode, _hs) = resolve_launch_mode(args, env_mode, is_tty, reply)
     match mode {
         .Proto => {
-            serve_proto_with_live_pty(move initial, pty_cfg, draw, update)?
+            serve_proto_with_live_pty_assets(move initial, pty_cfg, move assets, draw, update)?
             0u8
         }
         .ClassicInteractive => {

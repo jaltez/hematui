@@ -81,6 +81,16 @@ priv fn write_node(mut w: std.bytes.Writer, n: SceneNode) fails { WireError } {
     for line in n.props.lines {
         write_str(mut w, line)?
     }
+
+    // Media-only extension (protocol v2): absent for every other kind, so existing
+    // wire sizes are unchanged. Order: asset_id, alt_text, fit, px_w, px_h.
+    if n.kind == .Media {
+        write_str(mut w, n.props.asset_id)?
+        write_str(mut w, n.props.alt_text)?
+        w.push_u8(n.props.media_fit.to_u8())
+        w.push_u16_le(n.props.px_w)
+        w.push_u16_le(n.props.px_h)
+    }
 }
 
 priv fn read_node(mut r: std.bytes.Reader) -> SceneNode fails { WireError } {
@@ -127,6 +137,19 @@ priv fn read_node(mut r: std.bytes.Reader) -> SceneNode fails { WireError } {
         lines.push(read_str(mut r)?)
     }
 
+    let asset_id: str = ""
+    let alt_text: str = ""
+    let media_fit: MediaFit = .Contain
+    let px_w: u16 = 0
+    let px_h: u16 = 0
+    if kind == .Media {
+        asset_id = read_str(mut r)?
+        alt_text = read_str(mut r)?
+        media_fit = MediaFit.from_u8(r.u8() ?? fail .Truncated) ?? fail .InvalidTag
+        px_w = r.u16_le() ?? fail .Truncated
+        px_h = r.u16_le() ?? fail .Truncated
+    }
+
     SceneNode {
         id,
         kind,
@@ -152,6 +175,11 @@ priv fn read_node(mut r: std.bytes.Reader) -> SceneNode fails { WireError } {
             pty_stream_id,
             series,
             lines,
+            asset_id,
+            alt_text,
+            media_fit,
+            px_w,
+            px_h,
         },
     }
 }

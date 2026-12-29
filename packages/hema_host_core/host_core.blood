@@ -23,6 +23,38 @@ pub struct PtyStyledRow {
     pub cursor_col: u16,
 }
 
+/// One media asset pulled over `Channel.Assets`, addressed by the `asset_id` of the
+/// `Media` nodes that reference it. Bytes arrive as ordered (or re-ordered) chunks and the
+/// asset is `complete` once every expected chunk landed; `unavailable` marks an
+/// `AssetUnavailable` answer so the host stops asking.
+pub struct HostAsset {
+    pub id: str,
+    pub mime: hema.proto.AssetMime,
+    pub total_len: u32,
+    pub data: Vec<u8>,
+    pub received: Vec<bool>,
+    pub complete: bool,
+    pub unavailable: bool,
+}
+
+priv fn host_asset_new(move id: str, mime: hema.proto.AssetMime, total_len: u32) -> HostAsset {
+    let chunk = hema.proto.MAX_ASSET_CHUNK_BYTES.to_u64()
+    let expected = if total_len == 0 { 1u64 } else { (total_len.to_u64() + chunk - 1) / chunk }
+    let received = Vec.new<bool>()
+    for _ in 0..expected {
+        received.push(false)
+    }
+    HostAsset {
+        id,
+        mime,
+        total_len,
+        data: Vec.filled<u8>(total_len.to_u64(), 0u8),
+        received,
+        complete: total_len == 0,
+        unavailable: false,
+    }
+}
+
 priv fn ansi_index_to_rgb(idx: u8) -> u32 {
     match idx {
         0 => 0x1e293bu32
@@ -57,6 +89,8 @@ priv fn vt_color_to_rgb(c: vt.Color) -> Option<u32> {
 /// - Drives 60-120 fps closed-form springs via `pkg/motion`
 /// - Tracks responsive `ViewportProfile` + local 0ms mobile drawer state
 /// - Emulates embedded `PtyPane` byte streams locally via `pkg/vt`
+/// - Assembles media assets streamed on `Channel.Assets` and tells the host which
+///   `Media` nodes still need an `AssetRequest` (pull-based, per-client cache)
 pub struct HostSession {
     pub session_id: hema.proto.SessionId,
     pub gen: u64,
@@ -65,6 +99,8 @@ pub struct HostSession {
     pub viewport: hema.proto.ViewportProfile,
     pub drawer_open: bool,
     pub ptys: Vec<PtyTerminalSlot>,
+    pub assets: Vec<HostAsset>,
+    pub asset_requests_sent: Vec<str>,
 }
 
 pub fn HostSession.new() -> HostSession {
@@ -76,6 +112,8 @@ pub fn HostSession.new() -> HostSession {
         viewport: hema.proto.ViewportProfile.desktop(120, 36, 1280, 800),
         drawer_open: false,
         ptys: Vec.new<PtyTerminalSlot>(),
+        assets: Vec.new<HostAsset>(),
+        asset_requests_sent: Vec.new<str>(),
     }
 }
 
@@ -175,7 +213,113 @@ pub fn HostSession.pty_styled_rows(s: HostSession, stream_id: u16, max_rows: u64
     out
 }
 
-/// Applies one decoded `hema.proto.Frame` (Scene, Pty, or Control).
+/// Feeds one `Channel.Assets` chunk into the per-client asset cache (idempotent, order-tolerant).
+pub fn HostSession.feed_asset_chunk(mut s: HostSession, move chunk: hema.proto.AssetChunk) {
+    let idx: Option<u64> = .None
+    for i in 0..s.assets.len() {
+        if s.assets[i].id == chunk.asset_id {
+            idx = .Some(i)
+            break
+        }
+    }
+    let i = match idx {
+        .Some(i) => i
+        .None => {
+            s.assets.push(host_asset_new(chunk.asset_id.clone(), chunk.mime, chunk.total_len))
+            s.assets.len() - 1
+        }
+    }
+    if s.assets[i].total_len != chunk.total_len || s.assets[i].complete {
+        return
+    }
+    let base = chunk.offset.to_u64()
+    let chunk_len = hema.proto.MAX_ASSET_CHUNK_BYTES.to_u64()
+    let slot = if chunk_len == 0 { 0u64 } else { base / chunk_len }
+    for k in 0..chunk.data.len() {
+        s.assets[i].data[base + k] = chunk.data[k]
+    }
+    if slot < s.assets[i].received.len() {
+        s.assets[i].received[slot] = true
+    }
+    let all = for r in s.assets[i].received {
+        if !r {
+            break false
+        }
+    } else {
+        true
+    }
+    s.assets[i].complete = all
+}
+
+/// `asset_id`s of `Media` nodes in the retained tree that this client still has to pull:
+/// neither fully received, nor answered `AssetUnavailable`, nor requested already.
+pub fn HostSession.pending_asset_requests(s: HostSession) -> Vec<str> {
+    let out = Vec.new<str>()
+    for n in s.tree.nodes {
+        if n.kind != .Media || n.props.asset_id.is_empty() {
+            continue
+        }
+        let id = n.props.asset_id
+        let mut_state: Option<u64> = .None
+        for i in 0..s.assets.len() {
+            if s.assets[i].id == id {
+                mut_state = .Some(i)
+                break
+            }
+        }
+        let skip = match mut_state {
+            .Some(i) => s.assets[i].complete || s.assets[i].unavailable
+            .None => false
+        }
+        if !skip {
+            for sent in s.asset_requests_sent {
+                if sent == id {
+                    skip = true
+                    break
+                }
+            }
+        }
+        if !skip {
+            out.push(id.clone())
+        }
+    }
+    out
+}
+
+/// Records that `AssetRequest { asset_id }` has been sent, so it is not requested twice.
+pub fn HostSession.mark_asset_requested(mut s: HostSession, move id: str) {
+    for sent in s.asset_requests_sent {
+        if sent == id {
+            return
+        }
+    }
+    s.asset_requests_sent.push(id)
+}
+
+/// `asset_id`s whose bytes are fully assembled and not yet handed to the renderer.
+pub fn HostSession.ready_assets(s: HostSession) -> Vec<str> {
+    let out = Vec.new<str>()
+    for a in s.assets {
+        if a.complete && !a.unavailable && !a.data.is_empty() {
+            out.push(a.id.clone())
+        }
+    }
+    out
+}
+
+/// Hands a complete asset to the renderer exactly once and frees the cached bytes.
+pub fn HostSession.take_asset(mut s: HostSession, id: str) -> Option<HostAsset> {
+    for i in 0..s.assets.len() {
+        if s.assets[i].id == id && s.assets[i].complete && !s.assets[i].unavailable && !s.assets[i].data.is_empty() {
+            let asset = s.assets[i].clone()
+            s.assets[i].data = Vec.new<u8>()
+            return .Some(move asset)
+        }
+    }
+    .None
+}
+
+/// Applies one decoded `hema.proto.Frame` (Scene, Pty, Assets, or Control).
 pub fn HostSession.apply_frame(mut s: HostSession, frame: hema.proto.Frame) fails { hema.proto.WireError } {
     match frame.channel {
         .Scene => {
@@ -192,6 +336,10 @@ pub fn HostSession.apply_frame(mut s: HostSession, frame: hema.proto.Frame) fail
         .Pty => {
             s.feed_pty(frame.stream_id, frame.payload)
         }
+        .Assets => {
+            let chunk = hema.proto.decode_asset_chunk(frame.payload)?
+            s.feed_asset_chunk(move chunk)
+        }
         .Control => {
             let ctrl = hema.proto.decode_control(frame.payload)?
             match ctrl {
@@ -201,10 +349,33 @@ pub fn HostSession.apply_frame(mut s: HostSession, frame: hema.proto.Frame) fail
                         s.gen = current_gen
                     }
                 }
+                .AssetUnavailable { asset_id } => {
+                    let idx: Option<u64> = .None
+                    for i in 0..s.assets.len() {
+                        if s.assets[i].id == asset_id {
+                            idx = .Some(i)
+                            break
+                        }
+                    }
+                    match idx {
+                        .Some(i) => s.assets[i].unavailable = true
+                        .None => {
+                            s.assets.push(HostAsset {
+                                id: asset_id,
+                                mime: .Png,
+                                total_len: 0,
+                                data: Vec.new<u8>(),
+                                received: Vec.new<bool>(),
+                                complete: false,
+                                unavailable: true,
+                            })
+                        }
+                    }
+                }
                 _ => {}
             }
         }
-        .Input | .Assets => {}
+        .Input => {}
     }
 }
 

@@ -67,3 +67,73 @@ test "HostSession emulates live Channel.Pty ANSI/VT streams via pkg/vt" {
     assert lines[0].contains("deploy ok")
     assert lines[1].contains("ready>")
 }
+
+test "Media assets assemble from out-of-order chunks, drive pull requests, and hand bytes over once" {
+    let b = hema.kernel.TreeBuilder.new()
+    let _ = b.push_leaf("shot", .Media, hema.proto.NodeProps { asset_id: "shot:1", alt_text: "Screenshot", border: true })
+    let tree = b.finish()
+    let session = HostSession.new()
+    hema.kernel.apply_patch(mut session.tree, hema.kernel.diff_trees(hema.kernel.SceneTree.new(), tree, 1))
+
+    // Pull-based: the host learns what to request from the retained tree, and asks once.
+    let wanted = session.pending_asset_requests()
+    assert wanted.len() == 1 && wanted[0] == "shot:1"
+    session.mark_asset_requested("shot:1")
+    assert session.pending_asset_requests().is_empty()
+
+    // 600_000 bytes → three chunks; deliver the last one first.
+    let n = 600_000u64
+    let data = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        data.push((i % 253).to_u8())
+    }
+    let chunks = hema.proto.asset_chunks("shot:1", .Png, data)?
+    assert chunks.len() == 3
+    session.feed_asset_chunk(chunks[2].clone())
+    assert session.ready_assets().is_empty() && session.take_asset("shot:1").is_none()
+    session.feed_asset_chunk(chunks[0].clone())
+    assert session.ready_assets().is_empty()
+    session.feed_asset_chunk(chunks[1].clone())
+    let ready = session.ready_assets()
+    assert ready.len() == 1 && ready[0] == "shot:1"
+    match session.take_asset("shot:1") {
+        .Some(asset) => {
+            assert asset.mime == .Png && asset.total_len == n.to_u32() && asset.data == data
+        }
+        .None => assert false
+    }
+    // Bytes are handed over exactly once; a delivered asset is never requested again.
+    assert session.take_asset("shot:1").is_none() && session.ready_assets().is_empty()
+    assert session.pending_asset_requests().is_empty()
+
+    // Through real wire frames: an `AssetUnavailable` answer stops the requests too.
+    let b2 = hema.kernel.TreeBuilder.new()
+    let _ = b2.push_leaf("gone", .Media, hema.proto.NodeProps { asset_id: "gone:1", alt_text: "Gone" })
+    let tree2 = b2.finish()
+    let host = HostSession.new()
+    hema.kernel.apply_patch(mut host.tree, hema.kernel.diff_trees(hema.kernel.SceneTree.new(), tree2, 1))
+    let pending = host.pending_asset_requests()
+    assert pending.len() == 1 && pending[0] == "gone:1"
+    let _ = host.apply_wire_frame(hema.proto.encode_frame(hema.proto.Frame {
+        channel: .Control,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_control(.AssetUnavailable { asset_id: "gone:1" })?,
+    }, false)?)?
+    assert host.pending_asset_requests().is_empty() && host.ready_assets().is_empty()
+
+    let b3 = hema.kernel.TreeBuilder.new()
+    let _ = b3.push_leaf("wire", .Media, hema.proto.NodeProps { asset_id: "wire:1", alt_text: "Over the wire" })
+    let host2 = HostSession.new()
+    hema.kernel.apply_patch(mut host2.tree, hema.kernel.diff_trees(hema.kernel.SceneTree.new(), b3.finish(), 1))
+    for c in hema.proto.asset_chunks("wire:1", .Png, data)? {
+        let _ = host2.apply_wire_frame(hema.proto.encode_frame(hema.proto.Frame {
+            channel: .Assets,
+            flags: 0,
+            stream_id: 0,
+            payload: hema.proto.encode_asset_chunk(c)?,
+        }, false)?)?
+    }
+    let ready2 = host2.ready_assets()
+    assert ready2.len() == 1 && ready2[0] == "wire:1"
+}

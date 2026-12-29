@@ -145,7 +145,7 @@ test "deterministic network simulation: PTY flood + scene deltas under 50-250ms 
                                     session_id: server.session_id,
                                     current_gen: server.gen,
                                     was_delta: delta,
-                                }),
+                                })?,
                             }, false)?, tick + rtt)
                             held = .Some(hema.proto.encode_patch(patch)?)
                             held_gen = patch.gen
@@ -177,7 +177,7 @@ test "deterministic network simulation: PTY flood + scene deltas under 50-250ms 
                     client_id: client,
                     last_acked_gen: host_gen,
                     viewport: mobile,
-                }), tick + rtt)
+                })?, tick + rtt)
             }
 
             // 3. Traffic. A held Scene delta always goes out before anything newer —
@@ -332,7 +332,7 @@ test "deterministic network simulation: PTY flood + scene deltas under 50-250ms 
                                             pty_delivered += 1
                                             pty_bytes += fr.payload.len()
                                             // The host grants one credit back per Pty frame consumed.
-                                            push_whole(mut wires, mut to_app, hema.proto.encode_control(.WindowUpdate { channel: .Pty, stream_id: 1, credits: 1 }), tick + rtt)
+                                            push_whole(mut wires, mut to_app, hema.proto.encode_control(.WindowUpdate { channel: .Pty, stream_id: 1, credits: 1 })?, tick + rtt)
                                         }
                                         .Control => {
                                             let ack = try { hema.proto.decode_control(fr.payload)? } catch {

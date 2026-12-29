@@ -87,8 +87,8 @@ pub fn ViewportProfile.mobile(cols: u16, rows: u16, px_w: u16, px_h: u16) -> Vie
 }
 
 /// Control-channel messages governing session resumption (Scene-Graph SSP),
-/// multi-client viewports, flow-control credits, and liveness.
-@derive(Copy, Eq, Hash, Show)
+/// multi-client viewports, flow-control credits, asset pulls (media preview), and liveness.
+@derive(Eq, Hash, Show)
 pub enum ControlMsg {
     Hello { protocol_version: u16, client_id: ClientId, viewport: ViewportProfile },
     Resume { session_id: SessionId, client_id: ClientId, last_acked_gen: u64, viewport: ViewportProfile },
@@ -99,6 +99,37 @@ pub enum ControlMsg {
     Ping { seq: u64 },
     Pong { seq: u64 },
     Shutdown { code: u16 },
+    /// Host → app: pull-based media preview. The app answers with `Channel.Assets` chunks
+    /// (credit-paced) or `AssetUnavailable` when no asset with that id is registered.
+    AssetRequest { asset_id: str },
+    AssetUnavailable { asset_id: str },
+}
+
+/// Writes a length-prefixed UTF-8 string bounded by `MAX_ASSET_ID_LEN`.
+pub fn write_bounded_str(mut w: std.bytes.Writer, s: str) fails { WireError } {
+    let b = std.bytes.of_str(s)
+    if b.len() > MAX_ASSET_ID_LEN.to_u64() {
+        fail .FrameTooLarge
+    }
+    w.push_u16_le(b.len().to_u16())
+    w.push_bytes(b)
+}
+
+pub fn read_bounded_str(mut r: std.bytes.Reader) -> str fails { WireError } {
+    let n = r.u16_le() ?? fail .Truncated
+    if n > MAX_ASSET_ID_LEN {
+        fail .FrameTooLarge
+    }
+    let bytes = r.take(n.to_u64()) ?? fail .Truncated
+    try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail .CodecError }
+}
+
+priv fn write_control_str(mut w: std.bytes.Writer, s: str) fails { WireError } {
+    write_bounded_str(mut w, s)?
+}
+
+priv fn read_control_str(mut r: std.bytes.Reader) -> str fails { WireError } {
+    read_bounded_str(mut r)?
 }
 
 priv fn write_viewport(mut w: std.bytes.Writer, vp: ViewportProfile) {
@@ -133,7 +164,7 @@ priv fn read_viewport(mut r: std.bytes.Reader) -> ViewportProfile fails { WireEr
     }
 }
 
-pub fn encode_control(msg: ControlMsg) -> Vec<u8> {
+pub fn encode_control(msg: ControlMsg) -> Vec<u8> fails { WireError } {
     let w = std.bytes.Writer.with_capacity(40)
     match msg {
         .Hello { protocol_version, client_id, viewport } => {
@@ -183,6 +214,14 @@ pub fn encode_control(msg: ControlMsg) -> Vec<u8> {
             w.push_u8(9)
             w.push_u16_le(code)
         }
+        .AssetRequest { asset_id } => {
+            w.push_u8(10)
+            write_control_str(mut w, asset_id)?
+        }
+        .AssetUnavailable { asset_id } => {
+            w.push_u8(11)
+            write_control_str(mut w, asset_id)?
+        }
     }
     w.into_vec()
 }
@@ -229,6 +268,14 @@ pub fn decode_control(src: [u8]) -> ControlMsg fails { WireError } {
         7 => .Ping { seq: r.u64_le() ?? fail .Truncated }
         8 => .Pong { seq: r.u64_le() ?? fail .Truncated }
         9 => .Shutdown { code: r.u16_le() ?? fail .Truncated }
+        10 => {
+            let asset_id = read_control_str(mut r)?
+            .AssetRequest { asset_id }
+        }
+        11 => {
+            let asset_id = read_control_str(mut r)?
+            .AssetUnavailable { asset_id }
+        }
         _ => fail .InvalidTag
     }
 }

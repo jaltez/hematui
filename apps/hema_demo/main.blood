@@ -73,6 +73,30 @@ pub fn draw(s: State, mut v: hema.kit.View<Msg>) {
     }
 }
 
+/// MediaPreview showcase: a registered PNG pulled by the host over `Channel.Assets`,
+/// decoded with `pkg/image` and uploaded to the GPU window by `hema-host` (other hosts
+/// show the alt text). Kept out of the default workbench so its reference wire sizes hold.
+pub fn draw_media(s: State, mut v: hema.kit.View<Msg>) {
+    v.col("root", .{ gap: 1 }) { mut v =>
+        v.text("title", "HemaTUI MediaPreview — PNG over Channel.Assets", .{ bold: true })
+        v.media_preview("icon", hema.kit.MediaSpec {
+            asset_id: "icon:demo",
+            alt_text: "Demo icon (12x8 RGBA PNG)",
+            px_w: 12,
+            px_h: 8,
+        })
+        v.text("hint", "hema-host decodes it with pkg/image and uploads it to the GPU; other hosts show the alt text.", .{ dim: true })
+        v.button("inc", "Ticks: ${s.count} (+1)", .Increment, true)
+    }
+}
+
+/// The one asset `draw_media` references.
+pub fn demo_assets() -> Vec<hema.app.RegisteredAsset> {
+    let assets = Vec.new<hema.app.RegisteredAsset>()
+    assets.push(hema.app.RegisteredAsset { id: "icon:demo", mime: .Png, data: DEMO_ICON_PNG.to_vec() })
+    assets
+}
+
 pub fn update(mut s: State, move msg: Msg) -> hema.app.AppAction {
     match move msg {
         .Increment => {
@@ -137,7 +161,7 @@ priv fn run_snapshot_demo() needs { std.sys.Stdio } fails { std.sys.IoError, hem
             client_id: hema.proto.ClientId.new(2),
             last_acked_gen: 1,
             viewport: hema.proto.ViewportProfile.mobile(44, 24, 390, 844),
-        }),
+        })?,
     }, draw, update)?
     let resume_bytes = if resume_resp.len() >= 2 { resume_resp[1].len() } else { 0u64 }
 
@@ -181,6 +205,9 @@ pub fn main() -> u8 fails { std.sys.IoError, hema.proto.WireError } {
         if args.len() > 0 && args[0] == "--proto" {
             hema.app.serve_proto_with_live_pty(State {}, pty_cfg, draw, update)?
             return 0u8
+        }
+        if args.len() > 0 && args[0] == "--media" {
+            return hema.app.run_auto_with_assets(State {}, "HemaTUI MediaPreview", pty_cfg, demo_assets(), draw_media, update)?
         }
         run_snapshot_demo()?
         0u8

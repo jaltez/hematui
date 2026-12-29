@@ -52,7 +52,7 @@ test "generic AppServer drives a 20-line HemaTUI app with LZ4 deltas, Ping/Pong,
         channel: .Control,
         flags: 0,
         stream_id: 0,
-        payload: hema.proto.encode_control(.Ping { seq: 55 }),
+        payload: hema.proto.encode_control(.Ping { seq: 55 })?,
     }
     let pong_out = srv.handle_frame(ping, draw_counter, update_counter)?
     assert pong_out.len() == 1
@@ -89,4 +89,70 @@ test "resolve_launch_mode handles zero-flag auto-negotiation, non-TTY pipes, and
     // Explicit CLI --proto overrides env
     let (m_cli, _) = resolve_launch_mode(["--proto"], .Some("fallback"), true, .Some(.RecvDa1))
     assert m_cli == .Proto
+}
+
+priv fn draw_media_app(s: CounterState, mut v: hema.kit.View<CounterMsg>) {
+    v.panel("card", "Shot") { mut v =>
+        v.media_preview("shot", hema.kit.MediaSpec { asset_id: "shot:1", alt_text: "Screenshot", px_w: 12, px_h: 8 })
+        v.text("val", "Value: ${s.value}", .{ bold: true })
+    }
+}
+
+test "AppServer serves registered assets as Channel.Assets chunks and answers AssetUnavailable otherwise" {
+    let srv = AppServer.new<CounterState, CounterMsg>(CounterState {})
+    let n = hema.proto.MAX_ASSET_CHUNK_BYTES.to_u64() + 10
+    let data = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        data.push((i * 7 % 256).to_u8())
+    }
+    srv.register_asset("shot:1", .Png, data.clone())?
+    // Same id replaces, bounds are enforced at registration.
+    srv.register_asset("shot:1", .Png, data.clone())?
+    assert srv.assets.len() == 1
+    let too_big: Option<()> = try { .Some(srv.register_asset("big", .Png, Vec.filled<u8>(hema.proto.MAX_ASSET_BYTES.to_u64() + 1, 1u8))?) } catch {
+        hema.proto.WireError.FrameTooLarge => .None
+        _ => ?
+    }
+    assert too_big is .None
+    let too_long: Option<()> = try { .Some(srv.register_asset(std.text.repeat("x", 200), .Png, data.clone())?) } catch {
+        hema.proto.WireError.FrameTooLarge => .None
+        _ => ?
+    }
+    assert too_long is .None
+    assert srv.assets.len() == 1
+
+    let hit = srv.handle_frame(hema.proto.Frame {
+        channel: .Control,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_control(.AssetRequest { asset_id: "shot:1" })?,
+    }, draw_media_app, update_counter)?
+    // MAX_ASSET_CHUNK_BYTES + 10 bytes → exactly two `Assets` frames, in order.
+    assert hit.len() == 2
+    let (f0, _) = hema.proto.decode_frame(hit[0])?
+    let (f1, _) = hema.proto.decode_frame(hit[1])?
+    assert f0.channel == .Assets && f1.channel == .Assets
+    let c0 = hema.proto.decode_asset_chunk(f0.payload)?
+    let c1 = hema.proto.decode_asset_chunk(f1.payload)?
+    assert c0.offset == 0 && c0.data.len() == hema.proto.MAX_ASSET_CHUNK_BYTES.to_u64()
+    assert c1.offset == hema.proto.MAX_ASSET_CHUNK_BYTES && c1.data.len() == 10
+    let joined = Vec.with_capacity<u8>(n)
+    for b in c0.data {
+        joined.push(b)
+    }
+    for b in c1.data {
+        joined.push(b)
+    }
+    assert joined == data
+
+    let miss = srv.handle_frame(hema.proto.Frame {
+        channel: .Control,
+        flags: 0,
+        stream_id: 0,
+        payload: hema.proto.encode_control(.AssetRequest { asset_id: "nope" })?,
+    }, draw_media_app, update_counter)?
+    assert miss.len() == 1
+    let (fm, _) = hema.proto.decode_frame(miss[0])?
+    assert fm.channel == .Control
+    assert hema.proto.decode_control(fm.payload)? == .AssetUnavailable { asset_id: "nope" }
 }

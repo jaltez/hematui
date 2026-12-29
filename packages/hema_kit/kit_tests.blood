@@ -55,3 +55,22 @@ test "fuzzy Command Palette ranks best matches via pkg/fuzzy and VListWindow bou
     assert win.end == 50_024
     assert (win.end - win.first) == 28
 }
+
+test "media_preview builds a Media leaf carrying the asset id, alt text, fit and pixel size" {
+    let v = View.new<DemoMsg>()
+    v.media_preview("shot", MediaSpec {
+        asset_id: "shot:7",
+        alt_text: "Dashboard screenshot",
+        fit: .Cover,
+        px_w: 320,
+        px_h: 180,
+    })
+    let (tree, actions) = v.finish()
+    assert actions.len() == 0
+    assert tree.len() == 1
+    let n = tree.nodes[0]
+    assert n.kind == .Media
+    assert n.props.asset_id == "shot:7"
+    assert n.props.alt_text == "Dashboard screenshot" && n.props.title == "Dashboard screenshot"
+    assert n.props.media_fit == .Cover && n.props.px_w == 320 && n.props.px_h == 180
+}

@@ -200,7 +200,9 @@ priv fn draw_web_node(
             }
         }
         .Media => {
-            v.text(key, "[Media]", ui.StyleId.none())
+            // pkg/ui/web has no texture upload yet: show the alt text until it does.
+            let label = if node.props.alt_text.is_empty() { "[Media]" } else { "[Media] ${node.props.alt_text}" }
+            v.text(key, label, ui.StyleId.none())
         }
         .DiffView => {
             let st = v.style(ui.Style {

@@ -69,10 +69,22 @@ Once `HemaActive` is negotiated, all traffic over `stdin`/`stdout` consists of l
 | `1` | `Scene` | App → Host | High | Atomic retained-tree patches (`ScenePatch`), font/style table updates, declarative `MotionSpec` triggers |
 | `2` | `Input` | Host → App | Highest | Semantic `Msg` actions, keyboard (Kitty-grade key events + IME commits), pointer clicks/drags, viewport/vlist scroll-window requests, clipboard replies |
 | `3` | `Pty` | Bidirectional | Normal (credit-paced) | Raw VT byte streams for embedded `PtyPane` widgets, keyed by `Stream ID`, plus resize (`WinSize`) & signal control |
-| `4` | `Assets` | App → Host | Low (background) | Content-addressed (`hash` / `AssetId`) images, SVG paths, icons, and bitmap tiles with LRU eviction budgets |
+| `4` | `Assets` | App → Host | Low (background, credit-paced) | Media preview bytes: `AssetChunk` frames (§2b), pulled by the host with `Control.AssetRequest` |
+
+### 2b. Media Assets (protocol v2, pull-based)
+
+A `Media` node names an asset by `asset_id`; the bytes are **not** pushed with the scene. Each host keeps its own cache and pulls what it lacks:
+
+```text
+host → app   Control.AssetRequest   { asset_id }                 (tag 10; once per asset per host)
+app → host   Channel.Assets         AssetChunk × N               (credit-paced, see below)
+app → host   Control.AssetUnavailable { asset_id }               (tag 11; unknown id → host stops asking)
+```
+
+`AssetChunk` payload (tag `1`): `str asset_id` (u16 len, ≤ `MAX_ASSET_ID_LEN` = 128) · `u8 mime` (1 PNG, 2 JPEG, 3 WebP, 4 GIF, 5 BMP, 6 QOI) · `u32 total_len` (≤ `MAX_ASSET_BYTES` = 4 MiB) · `u32 offset` · `u32 data_len` (≤ `MAX_ASSET_CHUNK_BYTES` = 240 KiB) · `data`. Chunks may arrive out of order; the host reassembles by `offset` and hands the asset to its renderer once complete. Hosts that cannot render images (`hema-host-web` until `pkg/ui/web` grows texture upload, classic terminals) simply show `alt_text` and never request the bytes.
 
 ### Flow Control (Preventing Head-of-Line Blocking)
-- `Pty` and `Assets` channels use **credit-based flow control** (`Control.WindowUpdate(channel, stream_id, credits)`). A noisy `cat /dev/urandom` inside an embedded PTY pane can never starve `Control`, `Input`, or `Scene` updates.
+- `Pty` and `Assets` channels use **credit-based flow control** (`Control.WindowUpdate(channel, stream_id, credits)`; the app runtime also refills one credit per loop iteration for legacy hosts that never grant any). A noisy `cat /dev/urandom` inside an embedded PTY pane can never starve `Control`, `Input`, or `Scene` updates.
 - `Scene` frames carry monotonic `gen: u64` sequence numbers; the host echoes `Ack(gen)` so the app can pace updates under high WAN latency (coalescing intermediate redraws instead of queuing stale frames).
 
 ### Session Resumption & Multi-Client Viewports (Mobile-Ready)
@@ -95,13 +107,13 @@ To avoid rebuilding a browser while covering rich developer/OS-style TUIs, v0.1 
 | `Input` | Native-IME text / code input field | `value`, `placeholder`, `selection`, `multiline`, `masked` (password), `syntax_lang` (optional) |
 | `VList` | Virtualized high-volume list/table | `total_count`, `item_height` (fixed or estimated), `overscan`, mounted child slice; client scrolls locally and requests new window ranges on demand |
 | `Canvas` | Retained 2D vector / plot surface | Compact vector command list (`MoveTo`, `LineTo`, `QuadTo`, `CubicTo`, `Rect`, `Circle`, `Text`, `Fill`, `Stroke`, `Clip`) + optional local pan/zoom flag |
-| `Media` | Raster image / SVG asset reference | `asset_id`, `fit` (contain/cover/pixel), `tint`, `alt_text` — *reserved in v0.1: rendered as a labelled placeholder until `Channel.Assets` carries content* |
+| `Media` | Raster image asset reference (pull-based preview) | `asset_id`, `alt_text`, `media_fit` (contain/cover/pixel), `px_w`, `px_h` — *protocol v2: these five fields are wire-encoded only for `Media` nodes; bytes travel on `Channel.Assets` (§2b)* |
 | `PtyPane` | Embedded classic VT100/xterm terminal | `pty_stream_id`, `theme`, `font_size`, `scrollback_limit` — rendered locally by `pkg/vt` |
 | `DiffView` | Structured unified diff hunk viewer | `title`, `lines` (prefix-tagged `@@`/` `/`-`/`+`) |
 | `ApprovalCard` | Structured confirmation / permission card | `title`, `command`, `risk_badge`, primary `action_id` (approve) + `secondary_action_id` (reject) |
 | `StatusInbox` | Notification / background-task stream | `title`, `lines` as `ok|…` / `run|…` / `err|…` tagged items |
 
-> **v0.1 wire shape (as implemented).** Every `SceneNode` carries one flat `NodeProps` struct — `title`, `text`, `badge`, `action_id`, `secondary_action_id`, `dir`, `gap`, `pad`, `z_index`, `split_ratio_bp`, `selected`, `disabled`, `bold`, `dim`, `border`, `enter_motion`, `pty_stream_id`, `series: Vec<u16>` (`MAX_SERIES_LEN` 256), `lines: Vec<str>` (`MAX_LINES_LEN` 512) — rather than per-kind property bags. Richer per-kind props, style interning and bitmask partial updates remain design targets.
+> **Wire shape (as implemented, protocol v2).** Every `SceneNode` carries one flat `NodeProps` struct — `title`, `text`, `badge`, `action_id`, `secondary_action_id`, `dir`, `gap`, `pad`, `z_index`, `split_ratio_bp`, `selected`, `disabled`, `bold`, `dim`, `border`, `enter_motion`, `pty_stream_id`, `series: Vec<u16>` (`MAX_SERIES_LEN` 256), `lines: Vec<str>` (`MAX_LINES_LEN` 512) — rather than per-kind property bags. For `Media` nodes only, five extra fields follow (`asset_id`, `alt_text` as length-prefixed strings, `media_fit` u8, `px_w`/`px_h` u16), so every other node kind is byte-identical to v1. Richer per-kind props, style interning and bitmask partial updates remain design targets.
 
 ---
 

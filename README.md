@@ -36,15 +36,15 @@ flowchart TD
 
 | Package | Namespace | Caps / FFI | Role |
 |---|---|---|---|
-| `packages/hema_proto` | `hema.proto` | `caps: []` (Pure) | 13 semantic primitives, `ScenePatch`, `InputEvent` (incl. `TextChanged`, `SplitDragged`), `ControlMsg` (`Resume`, `ViewportProfile`), 8-byte mux framing with LZ4 + static UI dictionary (`FLAG_DICT_LZ4`), handshake & credit-mux state machines + `pkg/verify` proofs |
+| `packages/hema_proto` | `hema.proto` | `caps: []` (Pure) | 13 semantic primitives (incl. `Media` asset props), `ScenePatch`, `InputEvent` (incl. `TextChanged`, `SplitDragged`), `ControlMsg` (`Resume`, `ViewportProfile`, `AssetRequest`), content-addressed `Channel.Assets` chunks (≤ 240 KiB each, ≤ 4 MiB per asset), 8-byte mux framing with LZ4 + static UI dictionary (`FLAG_DICT_LZ4`), handshake & credit-mux state machines + `pkg/verify` proofs |
 | `packages/hema_kernel` | `hema.kernel` | `caps: []` (Pure) | Retained `SceneTree`, structural differ (`apply(a, diff(a, b)) == b`), capability router, resumable multi-client `SessionServer` (non-resizing mobile peeks) + `pkg/verify` proof |
-| `packages/hema_kit` | `hema.kit` | `caps: []` (Pure) | Elm-style `View<Msg>` builders: `split_h`, `panel`, `layer`, `button`, `sparkline`, `diff_view`, `approval_card`, `status_inbox`, `pty_pane`, `input`, `vlist` + `VListWindow`, and `pkg/fuzzy` `command_palette` |
+| `packages/hema_kit` | `hema.kit` | `caps: []` (Pure) | Elm-style `View<Msg>` builders: `split_h`, `panel`, `layer`, `button`, `sparkline`, `diff_view`, `approval_card`, `status_inbox`, `pty_pane`, `input`, `media_preview`, `vlist` + `VListWindow`, and `pkg/fuzzy` `command_palette` |
 | `packages/hema_host_core` | `hema.host.core` | `caps: []` (Pure) | Client scene sync, `pkg/motion` 60–120 fps spring tracks, `ViewportProfile` + drawer state, and pure-Blood `pkg/vt` VT500/xterm emulation with styled ANSI/RGB rows + cursor |
 | `packages/hema_transport` | `hema.transport` | `[.Stdio, .Process, .Clock]` | In-band APC/`DA1` probe parser, fragmented `FrameStream` accumulator, and OS `ssh -T -e none` / local child-process pipe driver (zero unaudited crypto) |
 | `packages/hema_pty` | `hema.pty` | `[.Env, .Process]`, `pty` FFI | Bridges real OS pseudo-terminals (`pkg/pty`: POSIX PTY / Windows ConPTY) to `Channel.Pty` frames |
-| `packages/hema_fallback` | `hema.fallback` | `[.Env, .Stdio, .Tty]`, `tui` | Narrow-screen-aware `pkg/tui` fallback (Unicode block sparklines, colored diffs, approval cards, status inbox), interactive `tui.run` runner, plus Kitty (`U+10EEEE`) & Sixel encoders (runtime tier dispatch pending) |
-| `packages/hema_app` | `hema.app` | App runtime | Reusable generic `AppServer<S, Msg>`, zero-flag `run_auto` negotiation, credit-muxed `serve_proto_with_live_pty`, and `run_classic_interactive` |
-| `apps/hema_host` | `hema.host` | Native GPU (`pkg/ui`) | Live `PoolTasks` + `ui.app.Runner` GPU Terminal 2.0 compositor (`Wide` desktop + `Compact` mobile drawer), `--exec`, `connect <user@host> -- <cmd>`, `--headless`, `--exec-probe` |
+| `packages/hema_fallback` | `hema.fallback` | `[.Env, .Stdio, .Tty]`, `tui` | Narrow-screen-aware `pkg/tui` fallback (Unicode block sparklines, colored diffs, approval cards, status inbox, `Media` alt-text placeholders), interactive `tui.run` runner, plus Kitty (`U+10EEEE`) & Sixel encoders (runtime tier dispatch pending) |
+| `packages/hema_app` | `hema.app` | App runtime | Reusable generic `AppServer<S, Msg>` with an asset registry (`register_asset` → `AssetRequest` answered with credit-paced `Channel.Assets` chunks), zero-flag `run_auto` negotiation, credit-muxed `serve_proto_with_live_pty`, and `run_classic_interactive` |
+| `apps/hema_host` | `hema.host` | Native GPU (`pkg/ui`, `pkg/image`) | Live `PoolTasks` + `ui.app.Runner` GPU Terminal 2.0 compositor (`Wide` desktop + `Compact` mobile drawer) that pulls `Media` assets on demand, decodes them with `pkg/image` and uploads them as GPU images, `--exec`, `connect <user@host> -- <cmd>`, `--headless`, `--exec-probe` |
 | `apps/hema_host_web` | `hema.host.web` | 0-import WASM (`pkg/ui/web`) | Tier-2 cross-OS & mobile WebAssembly host (**1.80 MB raw / 646 KB gzipped** in CI, 0 imports, 22 `@export` ABI symbols) + live canvas/PTY PWA (`apps/hema_host_web/pwa/`) |
 | `apps/hema_ws_bridge` | `hema.ws.bridge` | `[.Net, .Fs, .Process, ...]` | Zero-TLS pure-Blood RFC 6455 WebSocket-to-SSH/local bridge + static PWA server keeping remote sessions alive across mobile Wi-Fi↔5G reconnects |
 | `apps/hema_demo` | `hema.demo` | Workbench app | Agent & Ops Workbench showcasing live sparklines, diffs, approval cards, status inbox, animated command palette, continuous live PTY, `--auto`, `--interactive`, and `--proto` |
@@ -62,7 +62,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 # One-time per machine: dependency provenance receipts (required before any blood verb)
 blood pkg fetch
 
-# Run all 10 verification gates (check, lint, 41 tests incl. 3 formal proofs and a 200-trial
+# Run all 10 verification gates (check, lint, 48 tests incl. 3 formal proofs and a 200-trial
 # deterministic network simulation, native builds,
 # live two-process E2E IPC + PTY probe, headless GPU probe, WASM build + live Node/V8 E2E,
 # ui.web surface probe)
@@ -70,6 +70,9 @@ blood pkg fetch
 
 # Run the workbench interactively in your current terminal
 blood run hema.demo.main -- --interactive
+
+# MediaPreview showcase: a PNG pulled over Channel.Assets (hema-host renders it on the GPU)
+blood run hema.demo.main -- --media
 
 # Launch native GPU host (or connect over SSH)
 blood run hema.host.main
@@ -80,7 +83,7 @@ blood run hema.host.main -- connect user@host --jump bastion -- hema_demo --prot
 - **Wire efficiency**: `775B` initial 16-node workbench, `141B` metric delta, `191B` animated Command Palette delta, `302B` mobile `Control.Resume` catch-up delta (LZ4 + static UI dict) — printed by `hema_demo --snapshot` (gate 7).
 - **Zero-jitter motion**: `pkg/motion` springs settle on client in `17` frames @ 60 fps with `0` animation bytes over SSH.
 - **Compact WASM**: `hema_host_web.wasm` builds via `wasm-ld` to **`1,802,012 B` raw / `646,007 B` gzipped** (including `hema.proto`, `pkg/lz4`, `pkg/vt`, `pkg/motion`, and `pkg/ui/web`); the exact size shifts by a few KB with the Clang version.
-- **Quality gate**: `blood check` green, `0` `blood lint` findings, `41/41` tests passing (including 3 exhaustive `pkg/verify` finite-state model-checking proofs and a 200-trial deterministic network simulation: 50–250 ms RTT, MTU fragmentation, PTY flood and an SSH drop recovered by `Control.Resume`), live two-process E2E (`gen=3`, `nodes=16`, `live_pty_echo=true`) and the V8/Node WASM ↔ WebSocket ↔ `hema_demo --proto` E2E with mobile reconnect (`resume=ok`).
+- **Quality gate**: `blood check` green, `0` `blood lint` findings, `48/48` tests passing (including 3 exhaustive `pkg/verify` finite-state model-checking proofs and a 200-trial deterministic network simulation: 50–250 ms RTT, MTU fragmentation, PTY flood and an SSH drop recovered by `Control.Resume`), live two-process E2E (`gen=3`, `nodes=16`, `live_pty_echo=true`) and the V8/Node WASM ↔ WebSocket ↔ `hema_demo --proto` E2E with mobile reconnect (`resume=ok`).
 - **CI**: [green on `main`](https://github.com/jaltez/hematui/actions) since 2026-12-29 (the initial commit's only run failed at gate 1 for missing provenance receipts).
 
 ---

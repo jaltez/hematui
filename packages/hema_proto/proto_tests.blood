@@ -105,7 +105,7 @@ test "input event codec roundtrip" {
 test "control message codec roundtrip including Resume and ViewportProfile" {
     let desktop = ViewportProfile.desktop(140, 42, 1440, 900)
     let mobile = ViewportProfile.mobile(44, 24, 390, 844)
-    let msgs: [ControlMsg; 9] = [
+    let msgs: [ControlMsg; 11] = [
         .Hello { protocol_version: PROTOCOL_VERSION, client_id: ClientId.new(1), viewport: desktop },
         .Resume { session_id: SessionId.new(4242), client_id: ClientId.new(2), last_acked_gen: 7, viewport: mobile },
         .ResumeAck { session_id: SessionId.new(4242), current_gen: 11, was_delta: true },
@@ -115,12 +115,25 @@ test "control message codec roundtrip including Resume and ViewportProfile" {
         .Ping { seq: 99 },
         .Pong { seq: 99 },
         .Shutdown { code: 0 },
+        .AssetRequest { asset_id: "sha256:9f2c41" },
+        .AssetUnavailable { asset_id: "missing" },
     ]
     for m in msgs {
-        let enc = encode_control(m)
+        let enc = encode_control(m)?
         let dec = decode_control(enc)?
         assert dec == m
     }
+    // Asset ids are bounded on the wire: an oversize one is refused instead of silently cut.
+    let too_long: Option<Vec<u8>> = try { .Some(encode_control(.AssetRequest { asset_id: std.text.repeat("x", 300) })?) } catch {
+        WireError.FrameTooLarge => .None
+        _ => ?
+    }
+    assert too_long is .None
+    let ok_len: Option<Vec<u8>> = try { .Some(encode_control(.AssetRequest { asset_id: std.text.repeat("x", 128) })?) } catch {
+        WireError.FrameTooLarge => .None
+        _ => ?
+    }
+    assert ok_len is .Some
 }
 
 test "patch codec roundtrips Canvas series, DiffView lines, and ApprovalCard dual actions" {
@@ -303,4 +316,95 @@ impl verify.Named<MuxAction> for MuxModel {
 test "verify: multiplexer credit and priority invariants hold exhaustively" {
     let sp = verify.spec<MuxModel, MuxState, MuxAction>(MuxModel { max_queue: 2, max_credits: 2 })
     let _ = sp.explore(verify.ExploreOptions { name: "mux_safety", deadlock: false })
+}
+
+test "patch codec roundtrips Media asset props and leaves non-Media nodes byte-identical" {
+    let media = SceneNode {
+        id: NodeId.new(20),
+        kind: .Media,
+        parent: .None,
+        order: 0,
+        props: NodeProps {
+            title: "Latency chart",
+            asset_id: "chart:latency-24h",
+            alt_text: "Latency over 24 hours",
+            media_fit: .Cover,
+            px_w: 320,
+            px_h: 180,
+        },
+    }
+    let dec = decode_patch(encode_patch(ScenePatch { gen: 1, ops: [.Create(media.clone())] })?)?
+    assert dec.ops[0] == .Create(media.clone())
+    assert media.props.media_fit.to_u8() == 1
+
+    // Media-only fields never reach the wire for other kinds, so existing frame sizes hold.
+    let plain = SceneNode { id: NodeId.new(21), kind: .Text, parent: .None, order: 1, props: NodeProps { text: "hi" } }
+    let tainted = SceneNode {
+        id: NodeId.new(21),
+        kind: .Text,
+        parent: .None,
+        order: 1,
+        props: NodeProps { text: "hi", asset_id: "ignored", alt_text: "ignored", media_fit: .Pixel, px_w: 9, px_h: 9 },
+    }
+    assert encode_patch(ScenePatch { gen: 1, ops: [.Create(plain)] })? == encode_patch(ScenePatch { gen: 1, ops: [.Create(tainted)] })?
+}
+
+test "asset chunks split at MAX_ASSET_CHUNK_BYTES, roundtrip, and refuse oversize ids or ranges" {
+    let n = MAX_ASSET_CHUNK_BYTES.to_u64() * 2 + 7
+    let data = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        data.push((i % 251).to_u8())
+    }
+    let chunks = asset_chunks("icon", .Png, data)?
+    assert chunks.len() == 3
+    assert chunks[0].offset == 0 && chunks[0].total_len == n.to_u32()
+    assert chunks[0].data.len() == MAX_ASSET_CHUNK_BYTES.to_u64()
+    assert chunks[1].offset == MAX_ASSET_CHUNK_BYTES
+    assert chunks[2].offset == MAX_ASSET_CHUNK_BYTES * 2 && chunks[2].data.len() == 7
+
+    let out = Vec.with_capacity<u8>(n)
+    for c in chunks {
+        let wire = encode_asset_chunk(c)?
+        let dec = decode_asset_chunk(wire)?
+        assert dec.asset_id == "icon" && dec.mime == .Png && dec.total_len == n.to_u32()
+        for b in dec.data {
+            out.push(b)
+        }
+    }
+    assert out == data
+    assert asset_chunks("empty", .Png, data[0..0])?.len() == 0
+
+    let bad_id: Option<Vec<u8>> = try { .Some(encode_asset_chunk(AssetChunk {
+        asset_id: std.text.repeat("x", MAX_ASSET_ID_LEN.to_u64() + 1),
+        mime: .Png,
+        total_len: 1,
+        offset: 0,
+        data: [1u8],
+    })?) } catch {
+        WireError.FrameTooLarge => .None
+        _ => ?
+    }
+    assert bad_id is .None
+    let bad_range: Option<Vec<u8>> = try { .Some(encode_asset_chunk(AssetChunk {
+        asset_id: "a",
+        mime: .Png,
+        total_len: 4,
+        offset: 2,
+        data: [1u8, 1u8, 1u8],
+    })?) } catch {
+        WireError.FrameTooLarge => .None
+        _ => ?
+    }
+    assert bad_range is .None
+    let truncated: Option<AssetChunk> = try { .Some(decode_asset_chunk(encode_asset_chunk(AssetChunk {
+        asset_id: "a",
+        mime: .Png,
+        total_len: 4,
+        offset: 0,
+        data: [1u8, 1u8, 1u8, 1u8],
+    })?[0..6])?) } catch {
+        WireError.Truncated => .None
+        _ => ?
+    }
+    assert truncated is .None
 }

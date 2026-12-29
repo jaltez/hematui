@@ -241,3 +241,36 @@ pub fn View.pty_pane<Msg>(mut v: View<Msg>, key: str, title: str, stream_id: u16
         },
     )
 }
+
+/// Content-addressed image preview. The app registers the bytes with
+/// `hema.app.AppServer.register_asset(id, mime, data)`; hosts pull them over
+/// `Channel.Assets` on demand, decode locally and render natively (GPU image box on
+/// `hema-host`, alt-text placeholder on `hema-host-web` and classic terminals).
+@derive(Eq, Show)
+pub struct MediaSpec {
+    pub asset_id: str,
+    /// Accessible description; also the placeholder text on hosts without image support.
+    pub alt_text: str = "",
+    pub fit: hema.proto.MediaFit = .Contain,
+    /// Optional intrinsic size in pixels (lets hosts lay out before the bytes arrive).
+    pub px_w: u16 = 0,
+    pub px_h: u16 = 0,
+}
+
+/// Structured media preview for screenshots, diagrams and charts (replaces inline
+/// image protocol scraping); bytes are transferred only when a host asks for them.
+pub fn View.media_preview<Msg>(mut v: View<Msg>, key: str, move spec: MediaSpec) {
+    let _ = v.builder.push_leaf(
+        key,
+        .Media,
+        hema.proto.NodeProps {
+            title: spec.alt_text.clone(),
+            border: true,
+            asset_id: spec.asset_id,
+            alt_text: spec.alt_text,
+            media_fit: spec.fit,
+            px_w: spec.px_w,
+            px_h: spec.px_h,
+        },
+    )
+}

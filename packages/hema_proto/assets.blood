@@ -1,0 +1,139 @@
+namespace hema.proto
+
+/// Raster formats `Channel.Assets` can carry. The host decodes whatever its image stack
+/// supports (native `hema-host`: every format `pkg/image` decodes); v0.1 apps send PNG.
+@derive(Copy, Eq, Hash, Show)
+pub enum AssetMime {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+    Bmp,
+    Qoi,
+}
+
+pub fn AssetMime.to_u8(m: AssetMime) -> u8 {
+    match m {
+        .Png => 1
+        .Jpeg => 2
+        .Webp => 3
+        .Gif => 4
+        .Bmp => 5
+        .Qoi => 6
+    }
+}
+
+pub fn AssetMime.from_u8(b: u8) -> Option<AssetMime> {
+    match b {
+        1 => .Some(.Png)
+        2 => .Some(.Jpeg)
+        3 => .Some(.Webp)
+        4 => .Some(.Gif)
+        5 => .Some(.Bmp)
+        6 => .Some(.Qoi)
+        _ => .None
+    }
+}
+
+pub fn AssetMime.from_extension(ext: str) -> Option<AssetMime> {
+    let e = std.text.ascii_lower_str(ext)
+    match e {
+        "png" => .Some(.Png)
+        "jpg" | "jpeg" => .Some(.Jpeg)
+        "webp" => .Some(.Webp)
+        "gif" => .Some(.Gif)
+        "bmp" => .Some(.Bmp)
+        "qoi" => .Some(.Qoi)
+        _ => .None
+    }
+}
+
+/// One `Channel.Assets` frame payload: a byte range `[offset..offset+data.len())` of the
+/// asset `asset_id`, whose full encoding is `total_len` bytes long in format `mime`.
+///
+/// Wire layout (tag `1`):
+/// ```text
+/// u8  tag = 1 | str asset_id (u16 len + bytes, ≤ MAX_ASSET_ID_LEN) | u8 mime
+/// u32 total_len (≤ MAX_ASSET_BYTES) | u32 offset | u32 data_len (≤ MAX_ASSET_CHUNK_BYTES) | bytes
+/// ```
+@derive(Eq, Show)
+pub struct AssetChunk {
+    pub asset_id: str,
+    pub mime: AssetMime,
+    pub total_len: u32,
+    pub offset: u32,
+    pub data: Vec<u8>,
+}
+
+pub fn encode_asset_chunk(c: AssetChunk) -> Vec<u8> fails { WireError } {
+    if c.total_len > MAX_ASSET_BYTES {
+        fail .FrameTooLarge
+    }
+    if c.data.len() > MAX_ASSET_CHUNK_BYTES.to_u64() {
+        fail .FrameTooLarge
+    }
+    let end = c.offset.to_u64() + c.data.len()
+    if c.offset.to_u64() > c.total_len.to_u64() || end > c.total_len.to_u64() {
+        fail .FrameTooLarge
+    }
+    let w = std.bytes.Writer.with_capacity(32 + c.data.len())
+    w.push_u8(1)
+    write_bounded_str(mut w, c.asset_id)?
+    w.push_u8(c.mime.to_u8())
+    w.push_u32_le(c.total_len)
+    w.push_u32_le(c.offset)
+    w.push_u32_le(c.data.len().to_u32())
+    w.push_bytes(c.data)
+    w.into_vec()
+}
+
+pub fn decode_asset_chunk(src: [u8]) -> AssetChunk fails { WireError } {
+    let r = std.bytes.Reader.new(src)
+    let tag = r.u8() ?? fail .Truncated
+    if tag != 1 {
+        fail .InvalidTag
+    }
+    let asset_id = read_bounded_str(mut r)?
+    let mime = AssetMime.from_u8(r.u8() ?? fail .Truncated) ?? fail .InvalidTag
+    let total_len = r.u32_le() ?? fail .Truncated
+    let offset = r.u32_le() ?? fail .Truncated
+    let data_len = r.u32_le() ?? fail .Truncated
+    if total_len > MAX_ASSET_BYTES || data_len > MAX_ASSET_CHUNK_BYTES {
+        fail .FrameTooLarge
+    }
+    if offset.to_u64() > total_len.to_u64() || offset.to_u64() + data_len.to_u64() > total_len.to_u64() {
+        fail .FrameTooLarge
+    }
+    let bytes = r.take(data_len.to_u64()) ?? fail .Truncated
+    AssetChunk {
+        asset_id,
+        mime,
+        total_len,
+        offset,
+        data: bytes.to_vec(),
+    }
+}
+
+/// Splits `data` into ordered `AssetChunk`s of at most `MAX_ASSET_CHUNK_BYTES` bytes each
+/// (the last one may be shorter). Empty inputs yield no chunks.
+pub fn asset_chunks(asset_id: str, mime: AssetMime, data: [u8]) -> Vec<AssetChunk> fails { WireError } {
+    if data.len() > MAX_ASSET_BYTES.to_u64() {
+        fail .FrameTooLarge
+    }
+    let out = Vec.new<AssetChunk>()
+    let total = data.len().to_u32()
+    let pos: u64 = 0
+    while pos < data.len() {
+        let remaining = data.len() - pos
+        let n = if remaining > MAX_ASSET_CHUNK_BYTES.to_u64() { MAX_ASSET_CHUNK_BYTES.to_u64() } else { remaining }
+        out.push(AssetChunk {
+            asset_id: asset_id.clone(),
+            mime,
+            total_len: total,
+            offset: pos.to_u32(),
+            data: (data[pos..pos + n]).to_vec(),
+        })
+        pos += n
+    }
+    out
+}

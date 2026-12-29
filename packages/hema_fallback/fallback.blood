@@ -162,7 +162,9 @@ priv fn render_node<Msg: std.Clone>(
             }
         }
         .Media => {
-            v.text("[media]", .{ dim: true })
+            // Pixel protocols (Kitty/Sixel) are not dispatched at runtime yet: show the alt text.
+            let label = if node.props.alt_text.is_empty() { "[media]" } else { "[media] ${node.props.alt_text}" }
+            v.text(label, .{ dim: true })
         }
         .DiffView => {
             v.col(tui.Box { border: .Single, padding: tui.Insets.xy(1, 0), width: .Fill }) { mut v =>
